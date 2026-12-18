@@ -33,7 +33,7 @@
 //     await mkdir(uploadsDir, { recursive: true });
 //     await writeFile(path.join(uploadsDir, filename), buffer);
 
-//     const baseUrl = (process.env.BACKEND_URL ?? 'https://easyorder-backend-wnku.onrender.com').replace(/\/$/, '');
+//     const baseUrl = (process.env.BACKEND_URL ?? 'https://easy-order.duckdns.org').replace(/\/$/, '');
 //     const url     = `${baseUrl}/uploads/${filename}`;
 
 //     return NextResponse.json({ url });

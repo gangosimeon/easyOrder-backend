@@ -34,7 +34,7 @@ COPY . .
 
 # Variables d'environnement minimales pour le build
 # (les vraies valeurs sont injectées au runtime via --env-file)
-ARG NEXT_PUBLIC_BASE_URL=https://easyorder-backend-wnku.onrender.com
+ARG NEXT_PUBLIC_BASE_URL=https://easy-order.duckdns.org
 ARG FRONTEND_URL=https://www.jecreemaboutique.com
 
 ENV NEXT_PUBLIC_BASE_URL=${NEXT_PUBLIC_BASE_URL}

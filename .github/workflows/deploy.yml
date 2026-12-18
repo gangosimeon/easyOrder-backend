@@ -25,7 +25,7 @@ jobs:
           push: true
           tags: ghcr.io/gangosimeon/easyorder-backend:latest
           build-args: |
-            NEXT_PUBLIC_BASE_URL=https://easyorder-mzaka.duckdns.org
+            NEXT_PUBLIC_BASE_URL=https://easy-order.duckdns.org
 
       - uses: appleboy/ssh-action@v1
         with:

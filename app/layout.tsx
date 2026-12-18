@@ -1,7 +1,7 @@
 import type { ReactNode }  from 'react';
 import type { Metadata, Viewport } from 'next';
 
-const BASE_URL    = (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easyorder-backend-wnku.onrender.com').replace(/\/$/, '');
+const BASE_URL    = (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easy-order.duckdns.org').replace(/\/$/, '');
 const ANGULAR_URL = (process.env.FRONTEND_URL         ?? 'https://www.jecreemaboutique.com').replace(/\/$/, '');
 
 // ── Metadata globale (héritée / écrasée par generateMetadata des sous-pages) ──

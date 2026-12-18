@@ -6,7 +6,7 @@
     "version": "1.0.0"
   },
   "servers": [
-    { "url": "https://easyorder-backend-wnku.onrender.com", "description": "Production (Render)" },
+    { "url": "https://easy-order.duckdns.org", "description": "Production" },
     { "url": "http://localhost:4000", "description": "Développement local" }
   ],
   "components": {

@@ -39,7 +39,7 @@ async function resolveBaseUrl(): Promise<string> {
     const proto = h.get('x-forwarded-proto') ?? 'https';
     if (host) return `${proto}://${host}`;
   } catch { /* headers() peut lever hors contexte */ }
-  return (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easyorder-backend-wnku.onrender.com').replace(/\/$/, '');
+  return (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easy-order.duckdns.org').replace(/\/$/, '');
 }
 
 type PageProps = { params: Promise<{ slug: string }>; searchParams: Promise<{ p?: string | string[] }> };

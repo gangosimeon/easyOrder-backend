@@ -49,7 +49,7 @@ const CDN_CACHE = 'public, max-age=3600, stale-while-revalidate=86400';
 
 // ── URL de base (injectée au build) ──────────────────────────────────────────
 const BASE_URL =
-  (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easyorder-backend-wnku.onrender.com')
+  (process.env.NEXT_PUBLIC_BASE_URL ?? 'https://easy-order.duckdns.org')
     .replace(/\/$/, '');
 
 // ── Types ─────────────────────────────────────────────────────────────────────

@@ -2,7 +2,7 @@
  * Cloudflare Worker — JeCréeMaBoutique
  *
  * Rôle : détecter les bots sur /shop/:slug et les rediriger vers Next.js SSR
- *        (easyorder-backend-wnku.onrender.com) pour les meta OG dynamiques.
+ *        (easy-order.duckdns.org) pour les meta OG dynamiques.
  *        Tous les autres visiteurs reçoivent l'Angular SPA normalement.
  *
  * Déploiement :
@@ -11,7 +11,7 @@
  *   3. Dans "Triggers" → ajouter la route : jecreemaboutique.com/shop/*
  */
 
-const NEXTJS_ORIGIN = 'https://easyorder-backend-wnku.onrender.com';
+const NEXTJS_ORIGIN = 'https://easy-order.duckdns.org';
 
 // ── Patterns de bots (en minuscules) ────────────────────────────────────────
 const BOT_PATTERNS = [

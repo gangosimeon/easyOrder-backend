@@ -104,6 +104,18 @@ describe('Passage de synchronisation GestStock', () => {
     expect(consumer.consume.mock.invocationCallOrder[0]).toBeLessThan(consumer.consumeImages.mock.invocationCallOrder[0]);
   });
 
+  it('commandes (lot 5) : traitées après le catalogue et les images, avec la même liaison', async () => {
+    const active = await shopWithLink('ACTIVE');
+    const consumer = fakeConsumer();
+    const orders = { run: vi.fn(async (_input: ConsumeInput) => {}) };
+
+    await new GeststockSyncRunner({ consumer, orders }).runOnce();
+
+    expect(orders.run).toHaveBeenCalledTimes(1);
+    expect(orders.run.mock.calls[0][0]).toMatchObject({ linkId: active.linkId, shopId: active.shopId });
+    expect(consumer.consumeImages.mock.invocationCallOrder[0]).toBeLessThan(orders.run.mock.invocationCallOrder[0]);
+  });
+
   it('nouvelle liaison : état créé en SNAPSHOT_REQUIRED, le catalogue existant est copié par l’instantané initial', async () => {
     const { linkId } = await shopWithLink();
     let statusSeenByConsumer: string | undefined;

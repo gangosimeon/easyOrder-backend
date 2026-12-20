@@ -608,6 +608,104 @@ describe('Client HTTP GestStock', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
+  // --- Commandes en ligne (lot 5, G28) ------------------------------------------------------------------
+
+  function onlineOrder(overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      orderId: '0b7f6a52-6d0f-4c49-9a39-2f4f0e6f2a11', externalOrderId: '665f1b2c3d4e5f6a7b8c9d0e', status: 'RESERVED',
+      currency: 'XOF', customerName: 'Fatou K.', deliveryMode: 'pickup',
+      externalCreatedAt: '2026-12-20T10:00:00Z', createdAt: '2026-12-20T10:00:01Z',
+      lines: [{ productId: randomUUID(), quantity: 2, unitPrice: '650.00', priceVersion: 2 }],
+      reservation: { id: randomUUID(), status: 'RESERVED', expiresAt: '2026-12-20T10:30:01Z', allocations: [] },
+      ...overrides,
+    };
+  }
+
+  const orderBody = {
+    externalOrderId: '665f1b2c3d4e5f6a7b8c9d0e', createdAt: '2026-12-20T10:00:00.000Z', currency: 'XOF',
+    customer: { name: 'Fatou K.', phone: '22670000099' }, delivery: { mode: 'pickup' as const },
+    lines: [{ productId: randomUUID(), quantity: 2, unitPrice: '650.00', priceVersion: 2, label: 'Lunettes' }],
+  };
+
+  it('commande : POST /online-orders, corps transmis tel quel ; 201 → créée, réservation lue', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(201, onlineOrder()));
+    const result = await client.createOnlineOrder(link, orderBody);
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/online-orders`);
+    expect(init?.method).toBe('POST');
+    expect(header(init, 'content-type')).toBe('application/json');
+    expect(JSON.parse(String(init?.body))).toEqual(orderBody);
+    expect(result).toEqual({
+      created: true,
+      order: {
+        orderId: '0b7f6a52-6d0f-4c49-9a39-2f4f0e6f2a11', externalOrderId: '665f1b2c3d4e5f6a7b8c9d0e',
+        status: 'RESERVED', reason: null, reservationExpiresAt: new Date('2026-12-20T10:30:01Z'),
+      },
+    });
+  });
+
+  it('commande : 200 (rejouée) → created false ; REJECTED_STOCK sans réservation', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, onlineOrder({ status: 'REJECTED_STOCK', reservation: undefined })));
+    const result = await client.createOnlineOrder(link, orderBody);
+    expect(result.created).toBe(false);
+    expect(result.order).toMatchObject({ status: 'REJECTED_STOCK', reservationExpiresAt: null });
+  });
+
+  it.each([
+    ['orderId absent', onlineOrder({ orderId: undefined })],
+    ['statut absent', onlineOrder({ status: 42 })],
+    ['échéance illisible', onlineOrder({ reservation: { id: 'r', status: 'RESERVED', expiresAt: 'bientôt', allocations: [] } })],
+  ])('commande : réponse invalide (%s) → erreur de protocole', async (_name, body) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(201, body));
+    expect((await failure(client.createOnlineOrder(link, orderBody))).kind).toBe('PROTOCOL');
+  });
+
+  it.each([
+    [422, 'PRICE_VERSION_MISMATCH', 'REJECTED'],
+    [409, 'IDEMPOTENCY_KEY_REUSED', 'REJECTED'],
+    [503, 'SCHEMA_UPGRADE_IN_PROGRESS', 'UNAVAILABLE'],
+  ])('commande : %i %s → %s avec le code', async (status, code, kind) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(problem(status, code));
+    const error = await failure(client.createOnlineOrder(link, orderBody));
+    expect(error.kind).toBe(kind);
+    expect(error.details.code).toBe(code);
+  });
+
+  it('commande : lecture GET /online-orders/{id} (statut inconnu du client accepté tel quel)', async () => {
+    const link = credentials();
+    const orderId = '0b7f6a52-6d0f-4c49-9a39-2f4f0e6f2a11';
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, onlineOrder({ status: 'IN_PREPARATION', reservation: undefined })));
+    const order = await client.getOnlineOrder(link, orderId);
+    expect(String(fetchMock.mock.calls[1][0])).toBe(`${BASE}/online-orders/${orderId}`);
+    expect(fetchMock.mock.calls[1][1]?.method).toBe('GET');
+    expect(order.status).toBe('IN_PREPARATION');
+  });
+
+  it('commande : annulation POST /online-orders/{id}/cancel avec motif ; motif rendu', async () => {
+    const link = credentials();
+    const orderId = '0b7f6a52-6d0f-4c49-9a39-2f4f0e6f2a11';
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, onlineOrder({ status: 'CANCELLED', reason: 'Annulée par la boutique', reservation: undefined })));
+    const order = await client.cancelOnlineOrder(link, orderId, 'Annulée par la boutique');
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/online-orders/${orderId}/cancel`);
+    expect(init?.method).toBe('POST');
+    expect(JSON.parse(String(init?.body))).toEqual({ reason: 'Annulée par la boutique' });
+    expect(order).toMatchObject({ status: 'CANCELLED', reason: 'Annulée par la boutique' });
+  });
+
+  it('commande : annulation 409 ORDER_NOT_CANCELLABLE → REJECTED avec le code ; identifiant non canonique refusé sans appel', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(problem(409, 'ORDER_NOT_CANCELLABLE'));
+    const error = await failure(client.cancelOnlineOrder(link, '0b7f6a52-6d0f-4c49-9a39-2f4f0e6f2a11'));
+    expect(error).toMatchObject({ kind: 'REJECTED', details: { code: 'ORDER_NOT_CANCELLABLE' } });
+    await expect(client.getOnlineOrder(link, '../link')).rejects.toThrow();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   // --- companyName (J5, G15) ----------------------------------------------------------------------------
 
   it('companyName : lu dans l’échange du code, GET /link et la révocation', async () => {

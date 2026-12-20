@@ -3,6 +3,7 @@ import { orderRepository, CreateOrderData } from '@/repositories/order.repositor
 import { CreateOrderInput } from '@/validators/order.validator';
 import { sendPushToUser } from '@/services/push-notification.service';
 import Product from '@/models/product.model';
+import { prepareGeststockOrder, requestGeststockCancel, type OrderProduct } from '@/services/geststock-order.service';
 
 export async function getOrdersByShop(shopId: string) {
   return orderRepository.findByShopId(shopId);
@@ -37,6 +38,15 @@ export async function createOrder(shopId: string, data: CreateOrderInput) {
   const products = await Product.find({ _id: { $in: validIds }, shopId }).lean();
   const productById = new Map(products.map(p => [p._id.toString(), p]));
 
+  // Lot 5 : produits GestStock d'une boutique liée → prix validé exigé et transmission préparée (instantané figé).
+  // Identifiant et date fixés avant l'écriture : ils figurent dans l'instantané, enregistré avec la commande.
+  const orderId = new mongoose.Types.ObjectId();
+  const geststock = await prepareGeststockOrder(
+    shopId,
+    { ...data, orderId, createdAt: new Date() },
+    productById as unknown as Map<string, OrderProduct>
+  );
+
   const items = data.items.map(item => {
     const product = productById.get(item.productId);
     if (!product) {
@@ -54,7 +64,8 @@ export async function createOrder(shopId: string, data: CreateOrderInput) {
     return {
       productId: item.productId,
       productName: product.name,
-      price: product.price,
+      // Produit GestStock : le prix validé, celui transmis à GestStock.
+      price: geststock?.prices.get(item.productId) ?? product.price,
       quantity: item.quantity,
       image: product.image,
       unit: product.unit,
@@ -64,6 +75,8 @@ export async function createOrder(shopId: string, data: CreateOrderInput) {
   const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
 
   const createData: CreateOrderData = {
+    _id: orderId,
+    ...(geststock ? { geststock: geststock.geststock } : {}),
     shopId,
     customerName: data.customerName,
     customerPhone: data.customerPhone,
@@ -104,5 +117,7 @@ export async function updateOrderStatus(
   // appelant non autorisé sur l'existence des commandes d'autrui.
   const order = await orderRepository.updateStatus(id, shopId, status);
   if (!order) throw Object.assign(new Error('Commande introuvable'), { status: 404 });
+  // Lot 5 : annulation transmise à GestStock (réservation libérée) ou envoi abandonné, au prochain cycle.
+  if (status === 'cancelled' && order.geststock) await requestGeststockCancel(id, shopId);
   return order;
 }

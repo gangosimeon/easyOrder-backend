@@ -16,6 +16,7 @@ import { imageStoreFromEnv } from '@/lib/cloudinary-image-store';
 import { connectDB } from '@/lib/db';
 import { Logger } from '@/lib/logger';
 import { CatalogConsumerService } from '@/services/catalog-consumer.service';
+import { GeststockOrderSync } from '@/services/geststock-order.service';
 import { geststockClient } from '@/services/geststock-link.service';
 import { GeststockLinkRepository } from '@/repositories/geststock-link.repository';
 import { GeststockSyncRunner, abortableSleep, runSyncLoop, syncTimingFromEnv } from '@/services/geststock-sync.service';
@@ -37,7 +38,7 @@ async function main(): Promise<void> {
   const { intervalMs, budgetMs } = syncTimingFromEnv();
   Logger.info(`Synchronisation GestStock démarrée : un passage toutes les ${intervalMs / 1000} s, budget ${budgetMs / 1000} s.`);
 
-  await runSyncLoop({ runner: new GeststockSyncRunner({ consumer }), intervalMs, budgetMs, signal: controller.signal, sleep: abortableSleep });
+  await runSyncLoop({ runner: new GeststockSyncRunner({ consumer, orders: new GeststockOrderSync(geststockClient) }), intervalMs, budgetMs, signal: controller.signal, sleep: abortableSleep });
 
   await mongoose.disconnect();
   Logger.info('Synchronisation GestStock arrêtée.');

@@ -3,6 +3,7 @@ import { Logger } from '@/lib/logger';
 import SyncState from '@/models/syncstate.model';
 import { GeststockLinkRepository, type GeststockLinkView } from '@/repositories/geststock-link.repository';
 import type { CatalogConsumerService } from '@/services/catalog-consumer.service';
+import type { GeststockOrderSync } from '@/services/geststock-order.service';
 import { linkCredentials } from '@/services/geststock-link.service';
 
 /**
@@ -16,7 +17,10 @@ import { linkCredentials } from '@/services/geststock-link.service';
  * 2. `PAUSED` (liaison suspendue chez GestStock, 403) remis en `IDLE` après {@link PAUSE_RECHECK_MS} : la reprise
  *    est constatée au cycle suivant, ou la pause reposée ;
  * 3. consommateur du flux (bail par liaison : plusieurs processus peuvent tourner sans double traitement), puis
- *    images.
+ *    images ;
+ * 4. commandes (lot 5) : envoi des commandes en attente, annulations, suivi des statuts. Sans bail : un seul
+ *    processus de synchronisation doit tourner (un double envoi reste sans effet : GestStock est idempotent par
+ *    commande).
  *
  * Désactivé sauf si `GESTSTOCK_SYNC_ENABLED=true` **et** l'intégration activée (`GESTSTOCK_INTEGRATION_ENABLED`).
  * Une erreur sur une liaison est journalisée et n'arrête pas le passage. Un budget borne la durée du passage :
@@ -46,17 +50,21 @@ export interface SyncPassReport {
 
 export interface SyncRunnerDeps {
   consumer: Pick<CatalogConsumerService, 'consume' | 'consumeImages'>;
+  /** Commandes (lot 5) : envoi, annulations et suivi, après le catalogue. */
+  orders?: Pick<GeststockOrderSync, 'run'>;
   links?: Pick<GeststockLinkRepository, 'listActive'>;
   now?: () => number;
 }
 
 export class GeststockSyncRunner {
   private readonly consumer: SyncRunnerDeps['consumer'];
+  private readonly orders: SyncRunnerDeps['orders'];
   private readonly links: Pick<GeststockLinkRepository, 'listActive'>;
   private readonly now: () => number;
 
   constructor(deps: SyncRunnerDeps) {
     this.consumer = deps.consumer;
+    this.orders = deps.orders;
     this.links = deps.links ?? new GeststockLinkRepository();
     this.now = deps.now ?? Date.now;
   }
@@ -101,6 +109,8 @@ export class GeststockSyncRunner {
     };
     await this.consumer.consume(input);
     await this.consumer.consumeImages(input);
+    // Après le catalogue : les prix validés reçus dans ce cycle servent déjà aux commandes créées ensuite.
+    await this.orders?.run(input);
   }
 }
 

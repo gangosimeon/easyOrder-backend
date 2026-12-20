@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import Order, { IOrder } from '../models/order.model';
+import Order, { IOrder, IOrderGeststock } from '../models/order.model';
 import { escapeRegExp } from '@/lib/query-builder';
 
 /**
@@ -21,6 +21,10 @@ function orderFilter(shopId: string | null, search?: string): Record<string, unk
 // ── Types ───────────────────────────────────────────────────────────────────
 
 export interface CreateOrderData {
+  /** Fixé par l'appelant quand il figure dans l'instantané GestStock (lot 5). */
+  _id?: mongoose.Types.ObjectId;
+  /** Transmission à GestStock préparée (lot 5). */
+  geststock?: IOrderGeststock;
   shopId: string;
   customerName?: string;
   customerPhone?: string;

@@ -253,6 +253,35 @@ export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,100}$/;
 /** Identifiant GestStock sous forme canonique 8-4-4-4-12. */
 const CANONICAL_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/**
+ * Corps de `POST /online-orders` (G28), figé dans la commande JCMB à sa création : renvoyé à l'identique à chaque
+ * tentative (GestStock répond 409 IDEMPOTENCY_KEY_REUSED si le corps change pour le même `externalOrderId`).
+ */
+export interface OnlineOrderRequest {
+  externalOrderId: string;
+  /** Date ISO 8601. */
+  createdAt: string;
+  currency: string;
+  customer: { name: string; phone?: string };
+  delivery: { mode: 'pickup' | 'delivery'; address?: string };
+  note?: string;
+  lines: { productId: string; quantity: number; unitPrice: string; priceVersion: number; sku?: string; label?: string }[];
+}
+
+/**
+ * Commande en ligne vue par GestStock (`OnlineOrder`), réduite à ce que JCMB suit. Statuts connus : `RECEIVED`,
+ * `RESERVED`, `REJECTED_STOCK`, `CANCELLED`, `EXPIRED`, `CONVERTED` ; un autre statut est rendu tel quel.
+ */
+export interface OnlineOrderView {
+  orderId: string;
+  externalOrderId: string;
+  status: string;
+  /** Motif d'annulation. */
+  reason: string | null;
+  /** Échéance de la réservation ; `null` sans réservation. */
+  reservationExpiresAt: Date | null;
+}
+
 /** Page de résultats de `GET /catalog/changes`. */
 export interface CatalogChangePage {
   items: CatalogChangeEvent[];
@@ -652,6 +681,47 @@ export class GeststockClient {
       `/prices/proposals/${proposalId}`
     );
     if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
+  }
+
+  // --- Commandes en ligne (lot 5, G28) -------------------------------------------------------------------------
+
+  /**
+   * Transmet une commande (`POST /online-orders`, portée `orders:write`), idempotente par (liaison,
+   * `externalOrderId`) : `created` est `false` si GestStock renvoie la commande déjà enregistrée. Stock insuffisant :
+   * statut `REJECTED_STOCK`, sans erreur. Refus : `REJECTED` avec le code (`PRICE_VERSION_MISMATCH`…).
+   */
+  async createOnlineOrder(credentials: LinkCredentials, request: OnlineOrderRequest): Promise<{ created: boolean; order: OnlineOrderView }> {
+    const result = await this.withLinkToken(
+      credentials,
+      (token) => ({ method: 'POST', headers: { ...bearer(token), 'content-type': 'application/json' }, body: JSON.stringify(request) }),
+      '/online-orders'
+    );
+    if (result.status !== 200 && result.status !== 201) throw linkFailure(result, credentials.linkId, this);
+    return { created: result.status === 201, order: onlineOrderView(result.body, 'POST /online-orders') };
+  }
+
+  /** Commande par son identifiant GestStock (`GET /online-orders/{id}`, portée `orders:read`) ; constate l'expiration. */
+  async getOnlineOrder(credentials: LinkCredentials, orderId: string): Promise<OnlineOrderView> {
+    if (!CANONICAL_UUID.test(orderId)) throw new RangeError('Identifiant de commande non canonique.');
+    const result = await this.withLinkToken(credentials, (token) => ({ method: 'GET', headers: bearer(token) }), `/online-orders/${orderId}`);
+    if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
+    return onlineOrderView(result.body, 'GET /online-orders/{id}');
+  }
+
+  /** Annule la commande (`POST /online-orders/{id}/cancel`, portée `orders:write`) ; déjà annulée : succès. */
+  async cancelOnlineOrder(credentials: LinkCredentials, orderId: string, reason?: string): Promise<OnlineOrderView> {
+    if (!CANONICAL_UUID.test(orderId)) throw new RangeError('Identifiant de commande non canonique.');
+    const result = await this.withLinkToken(
+      credentials,
+      (token) => ({
+        method: 'POST',
+        headers: { ...bearer(token), 'content-type': 'application/json' },
+        body: JSON.stringify(reason === undefined ? {} : { reason }),
+      }),
+      `/online-orders/${orderId}/cancel`
+    );
+    if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
+    return onlineOrderView(result.body, 'POST /online-orders/{id}/cancel');
   }
 
   // --- Rotation du secret (G14, J12.2) -------------------------------------------------------------------------
@@ -1055,6 +1125,30 @@ export function parseChannelPrice(raw: unknown): ChannelPriceView | null {
     approved,
     pending,
     referenceChangedSinceApproval: view.referenceChangedSinceApproval,
+  };
+}
+
+/** Commande en ligne renvoyée par GestStock, réduite aux champs suivis par JCMB. */
+function onlineOrderView(raw: unknown, context: string): OnlineOrderView {
+  const body = raw as Record<string, unknown> | undefined;
+  if (
+    !body || typeof body.orderId !== 'string' || !CANONICAL_UUID.test(body.orderId) ||
+    typeof body.externalOrderId !== 'string' || typeof body.status !== 'string' || !/^[A-Z_]{1,32}$/.test(body.status)
+  ) {
+    throw protocol(context);
+  }
+  let reservationExpiresAt: Date | null = null;
+  if (body.reservation !== undefined && body.reservation !== null) {
+    const expiresAt = (body.reservation as { expiresAt?: unknown }).expiresAt;
+    reservationExpiresAt = typeof expiresAt === 'string' ? new Date(expiresAt) : null;
+    if (!reservationExpiresAt || Number.isNaN(reservationExpiresAt.getTime())) throw protocol(context);
+  }
+  return {
+    orderId: body.orderId,
+    externalOrderId: body.externalOrderId,
+    status: body.status,
+    reason: typeof body.reason === 'string' ? body.reason.slice(0, 500) : null,
+    reservationExpiresAt,
   };
 }
 

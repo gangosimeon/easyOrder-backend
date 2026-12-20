@@ -1476,4 +1476,124 @@ describe('CatalogConsumerService (lot 3, J7b)', () => {
       expect(catAfter).not.toBeNull();
     });
   });
+  // --- Disponibilité (lot 4) --------------------------------------------------------------
+
+  describe('Disponibilité (lot 4)', () => {
+    /** Produit GestStock synchronisé, stock géré jusque-là par la boutique. */
+    async function syncedProduct(shopId: string, stock = 7, inStock = true): Promise<string> {
+      const catId = 'cat-av-' + new mongoose.Types.ObjectId().toString();
+      const prodId = new mongoose.Types.ObjectId().toString();
+      const cat = await Category.create({ shopId, name: 'CatAv ' + catId, normalizedName: 'catav' + catId,
+        external: { source: 'geststock', id: catId, version: 1 } });
+      await Product.create({ shopId, categoryId: cat._id, name: 'Produit', price: 1000, stock, inStock,
+        external: { source: 'geststock', id: prodId, version: 1 } });
+      return prodId;
+    }
+
+    function availabilityEvent(seq: number, productId: string, available: unknown, computedAt: unknown) {
+      return {
+        seq, type: 'AVAILABILITY', objectId: productId, version: seq,
+        operation: 'UPSERT' as const, occurredAt: '2026-12-20T10:00:00Z',
+        data: { productId, available, perWarehouse: [], computedAt },
+      };
+    }
+
+    it('événement AVAILABILITY → stock, inStock et date de la disponibilité ; curseur avancé', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const prodId = await syncedProduct(shopId);
+      const { service } = makeService([{ items: [availabilityEvent(3, prodId, 12, '2026-12-20T10:00:00Z')], hasMore: false, lastSeq: 3 }]);
+      await service.consume(input(shopId));
+      const prod = await Product.findOne({ shopId, 'external.id': prodId }).lean();
+      expect(prod).toMatchObject({ stock: 12, inStock: true });
+      expect(prod?.availabilityAt?.toISOString()).toBe('2026-12-20T10:00:00.000Z');
+      expect((await SyncState.findOne({ linkId }).lean())).toMatchObject({ after: 3, status: 'IDLE' });
+    });
+
+    it('disponibilité 0 → inStock false (produit visible mais en rupture)', async () => {
+      const shopId = await createShopId();
+      const { input } = makeTest();
+      const prodId = await syncedProduct(shopId, 5, true);
+      const { service } = makeService([{ items: [availabilityEvent(1, prodId, 0, '2026-12-20T10:00:00Z')], hasMore: false, lastSeq: 1 }]);
+      await service.consume(input(shopId));
+      expect(await Product.findOne({ shopId, 'external.id': prodId }).lean()).toMatchObject({ stock: 0, inStock: false, visibleInShop: true });
+    });
+
+    it('disponibilité plus ancienne ou identique à celle connue → ignorée (jamais de retour en arrière)', async () => {
+      const shopId = await createShopId();
+      const { input } = makeTest();
+      const prodId = await syncedProduct(shopId);
+      await Product.updateOne({ shopId, 'external.id': prodId }, { $set: { stock: 4, inStock: true, availabilityAt: new Date('2026-12-20T10:05:00Z') } });
+      const { service } = makeService([{ items: [
+        availabilityEvent(1, prodId, 99, '2026-12-20T10:00:00Z'),
+        availabilityEvent(2, prodId, 98, '2026-12-20T10:05:00Z'),
+      ], hasMore: false, lastSeq: 2 }]);
+      await service.consume(input(shopId));
+      expect(await Product.findOne({ shopId, 'external.id': prodId }).lean()).toMatchObject({ stock: 4 });
+    });
+
+    it('produit inconnu de la boutique, ou donnée illisible → ignoré sans bloquer le flux', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const prodId = await syncedProduct(shopId, 7);
+      const { service } = makeService([{ items: [
+        availabilityEvent(1, new mongoose.Types.ObjectId().toString(), 3, '2026-12-20T10:00:00Z'),
+        availabilityEvent(2, prodId, -1, '2026-12-20T10:00:00Z'),
+        availabilityEvent(3, prodId, 2.5, '2026-12-20T10:00:00Z'),
+        availabilityEvent(4, prodId, 3, 'pas une date'),
+      ], hasMore: false, lastSeq: 4 }]);
+      await service.consume(input(shopId));
+      expect(await Product.findOne({ shopId, 'external.id': prodId }).lean()).toMatchObject({ stock: 7 });
+      expect((await SyncState.findOne({ linkId }).lean())).toMatchObject({ after: 4, status: 'IDLE' });
+    });
+
+    it('produit indépendant (sans external GestStock) → jamais modifié', async () => {
+      const shopId = await createShopId();
+      const { input } = makeTest();
+      const cat = await Category.create({ shopId, name: 'Locale', normalizedName: 'locale' });
+      const local = await Product.create({ shopId, categoryId: cat._id, name: 'Local', price: 500, stock: 9 });
+      const { service } = makeService([{ items: [availabilityEvent(1, local._id.toString(), 0, '2026-12-20T10:00:00Z')], hasMore: false, lastSeq: 1 }]);
+      await service.consume(input(shopId));
+      expect(await Product.findById(local._id).lean()).toMatchObject({ stock: 9, inStock: true });
+    });
+
+    it('instantané avec section availability → appliquée après les produits', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const catId = 'cat-avs-' + new mongoose.Types.ObjectId().toString();
+      const prodId = new mongoose.Types.ObjectId().toString();
+      await SyncState.create({ linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED' });
+      const { service } = makeSnapshotService([{
+        asOfSeq: 8, currency: 'XOF',
+        categories: [{ id: catId, name: 'Boissons', version: 1 }],
+        products: [{ id: prodId, name: 'Eau', categoryId: catId, referencePrice: '300.00', unit: 'u', version: 1 }],
+        productImages: [],
+        availability: [{ productId: prodId, available: 25, perWarehouse: [], computedAt: '2026-12-20T09:00:00Z' }],
+        nextPageToken: null,
+      }]);
+      await service.consume(input(shopId));
+      const prod = await Product.findOne({ shopId, 'external.id': prodId }).lean();
+      expect(prod).toMatchObject({ stock: 25, inStock: true });
+      expect(prod?.availabilityAt?.toISOString()).toBe('2026-12-20T09:00:00.000Z');
+    });
+
+    it('instantané sans section availability (liaison sans stock:read) → stock de la boutique conservé', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const prodId = await syncedProduct(shopId, 6);
+      const product = await Product.findOne({ shopId, 'external.id': prodId }).lean();
+      const cat = await Category.findById(product!.categoryId).lean();
+      await SyncState.create({ linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED' });
+      const { service } = makeSnapshotService([{
+        asOfSeq: 2, currency: 'XOF',
+        categories: [{ id: cat!.external!.id, name: 'Cat', version: 2 }],
+        products: [{ id: prodId, name: 'Produit', categoryId: cat!.external!.id, referencePrice: '1000.00', unit: '', version: 2 }],
+        productImages: [], availability: null, nextPageToken: null,
+      }]);
+      await service.consume(input(shopId));
+      const after = await Product.findOne({ shopId, 'external.id': prodId }).lean();
+      expect(after).toMatchObject({ stock: 6, inStock: true });
+      expect(after?.availabilityAt ?? null).toBeNull();
+    });
+  });
 });

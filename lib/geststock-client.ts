@@ -207,6 +207,11 @@ export interface SnapshotPage {
   categories: Record<string, unknown>[];
   products: Record<string, unknown>[];
   productImages: Record<string, unknown>[];
+  /**
+   * Disponibilités de la page (lot 4 ; `{ productId, available, perWarehouse, computedAt }`). `null` ou absent si
+   * GestStock omet le champ : liaison sans la portée `stock:read` (v17-D1), le stock reste alors géré par la boutique.
+   */
+  availability?: Record<string, unknown>[] | null;
   /** `null` sur la dernière page. */
   nextPageToken: string | null;
 }
@@ -451,7 +456,7 @@ export class GeststockClient {
     if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
     const page = result.body as {
       asOfSeq?: unknown; currency?: unknown;
-      categories?: unknown; products?: unknown; productImages?: unknown;
+      categories?: unknown; products?: unknown; productImages?: unknown; availability?: unknown;
       nextPageToken?: unknown;
     } | undefined;
     if (typeof page?.asOfSeq !== 'number' || !Array.isArray(page?.categories) || !Array.isArray(page?.products)) {
@@ -463,6 +468,7 @@ export class GeststockClient {
       categories: page.categories as Record<string, unknown>[],
       products: page.products as Record<string, unknown>[],
       productImages: Array.isArray(page.productImages) ? page.productImages as Record<string, unknown>[] : [],
+      availability: Array.isArray(page.availability) ? page.availability as Record<string, unknown>[] : null,
       nextPageToken: typeof page.nextPageToken === 'string' ? page.nextPageToken : null,
     };
   }

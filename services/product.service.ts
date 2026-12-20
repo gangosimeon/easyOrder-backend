@@ -1,5 +1,8 @@
+import mongoose from 'mongoose';
+
 import Product from '@/models/product.model';
 import Category from '@/models/category.model';
+import GeststockLink from '@/models/geststock-link.model';
 import { CreateProductInput, UpdateProductInput } from '@/validators/product.validator';
 
 export async function getProductsByShop(shopId: string, categoryId?: string) {
@@ -29,13 +32,30 @@ export async function updateProduct(id: string, shopId: string, data: UpdateProd
       throw Object.assign(new Error('Catégorie introuvable pour cette boutique'), { status: 400 });
     }
   }
+  const changes: UpdateProductInput = { ...data };
+  if ((changes.stock !== undefined || changes.inStock !== undefined) && (await isStockFromGeststock(id, shopId))) {
+    // Lot 4 : le stock vient de GestStock ; ignoré sans refuser la requête (l'écran renvoie le formulaire entier).
+    delete changes.stock;
+    delete changes.inStock;
+  }
   const prod = await Product.findOneAndUpdate(
     { _id: id, shopId },
-    { $set: data },
+    { $set: changes },
     { new: true, runValidators: true }
   );
   if (!prod) throw Object.assign(new Error('Produit introuvable'), { status: 404 });
   return prod;
+}
+
+/**
+ * Stock géré par GestStock (lot 4) : produit synchronisé ayant reçu au moins une disponibilité (`availabilityAt`),
+ * et liaison de la boutique non révoquée. Après une révocation, la boutique reprend la main sur son stock.
+ */
+async function isStockFromGeststock(id: string, shopId: string): Promise<boolean> {
+  if (!mongoose.isValidObjectId(id) || !mongoose.isValidObjectId(shopId)) return false;
+  const synced = await Product.exists({ _id: id, shopId, 'external.source': 'geststock', availabilityAt: { $ne: null } });
+  if (!synced) return false;
+  return (await GeststockLink.exists({ activeShopId: new mongoose.Types.ObjectId(shopId) })) !== null;
 }
 
 export async function deleteProduct(id: string, shopId: string) {

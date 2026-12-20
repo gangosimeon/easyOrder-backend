@@ -25,7 +25,9 @@ import { GeststockLinkRepository } from '@/repositories/geststock-link.repositor
  * 7. ARCHIVE CATEGORY : curseur avancé (J10).
  * 8. PRODUCT_IMAGE : empreinte SHA-256 (`imageSha256`) enregistrée sur le produit (version-conditionné) ;
  *    curseur toujours avancé. Téléchargement différé dans `consumeImages()` (J9).
- *    CHANNEL_PRICE, AVAILABILITY, ONLINE_ORDER_STATUS : curseur avancé.
+ *    AVAILABILITY (lot 4) : `stock`, `inStock` et `availabilityAt` du produit synchronisé, seulement si la
+ *    disponibilité est plus récente que celle connue ; produit inconnu ou donnée illisible : ignoré, curseur avancé.
+ *    CHANNEL_PRICE, ONLINE_ORDER_STATUS : curseur avancé.
  * 9. Type inconnu : BLOCKED/UNKNOWN_EVENT, curseur arrêté.
  * 10. `price` : posé seulement à la création ; `externalPrice` mis à jour à chaque version.
  * 11. Accusé de réception (`POST /catalog/changes/ack`) : après le dernier curseur sauvegardé ;
@@ -46,7 +48,7 @@ const LEASE_DURATION_MS = 30_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 
 /** Types dont le curseur avance sans traitement (lots futurs ou déjà gérés ailleurs). */
-const SKIP_TYPES = new Set(['CHANNEL_PRICE', 'AVAILABILITY', 'ONLINE_ORDER_STATUS']);
+const SKIP_TYPES = new Set(['CHANNEL_PRICE', 'ONLINE_ORDER_STATUS']);
 
 /** Statuts terminaux : aucun appel GestStock (hors SNAPSHOT_REQUIRED géré par consumeSnapshot). */
 const TERMINAL_STATUSES = new Set(['CURSOR_AHEAD', 'PAUSED']);
@@ -222,7 +224,8 @@ export class CatalogConsumerService {
     const categories    = page.items.filter((e) => e.type === 'CATEGORY');
     const products      = page.items.filter((e) => e.type === 'PRODUCT');
     const productImages = page.items.filter((e) => e.type === 'PRODUCT_IMAGE');
-    const others        = page.items.filter((e) => e.type !== 'CATEGORY' && e.type !== 'PRODUCT' && e.type !== 'PRODUCT_IMAGE');
+    const availability  = page.items.filter((e) => e.type === 'AVAILABILITY');
+    const others        = page.items.filter((e) => !['CATEGORY', 'PRODUCT', 'PRODUCT_IMAGE', 'AVAILABILITY'].includes(e.type));
 
     // CATEGORY en premier (les PRODUCT en dépendent)
     for (const event of categories) {
@@ -268,6 +271,17 @@ export class CatalogConsumerService {
           await this.applyProductImageState(input.shopId, event);
         } catch (err) {
           Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, seq ${event.seq} (PRODUCT_IMAGE) : erreur (${(err as Error)?.message ?? err}).`);
+        }
+      }
+    }
+
+    // AVAILABILITY (lot 4) : après les produits (un produit créé dans la même page reçoit sa disponibilité)
+    for (const event of availability) {
+      if (event.operation === 'UPSERT' && event.data) {
+        try {
+          await this.applyAvailability(input, event.data);
+        } catch (err) {
+          Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, seq ${event.seq} (AVAILABILITY) : erreur (${(err as Error)?.message ?? err}).`);
         }
       }
     }
@@ -561,6 +575,37 @@ export class CatalogConsumerService {
     }
   }
 
+  // --- Disponibilité (lot 4) -------------------------------------------------------------
+
+  /**
+   * Applique une disponibilité GestStock (`{ productId, available, computedAt }`, événement AVAILABILITY ou section
+   * de l'instantané) au produit synchronisé : `stock = available`, `inStock = available > 0`, `availabilityAt =
+   * computedAt`. Seulement si elle est plus récente que la dernière appliquée (aucun retour en arrière). Produit
+   * indépendant ou inconnu de la boutique : rien. Donnée illisible : ignorée (journalisée).
+   */
+  private async applyAvailability(input: ConsumeInput, raw: Record<string, unknown>): Promise<void> {
+    const productId = raw.productId;
+    const available = raw.available;
+    const computedAt = typeof raw.computedAt === 'string' ? new Date(raw.computedAt) : null;
+    if (
+      typeof productId !== 'string' || productId.length === 0 ||
+      typeof available !== 'number' || !Number.isInteger(available) || available < 0 ||
+      !computedAt || Number.isNaN(computedAt.getTime())
+    ) {
+      Logger.warn(`Consommateur GestStock — liaison ${input.linkId} : disponibilité illisible, ignorée.`);
+      return;
+    }
+    await Product.updateOne(
+      {
+        shopId: input.shopId,
+        'external.source': 'geststock',
+        'external.id': productId,
+        $or: [{ availabilityAt: null }, { availabilityAt: { $lt: computedAt } }],
+      },
+      { $set: { stock: available, inStock: available > 0, availabilityAt: computedAt } }
+    );
+  }
+
   // --- Gestion des erreurs de l'appel GestStock ------------------------------------------
 
   private async handleFetchError(input: ConsumeInput, err: unknown, leaseOwner: string): Promise<void> {
@@ -707,6 +752,15 @@ export class CatalogConsumerService {
           await this.applyProductImageState(input.shopId, imageEvent);
         } catch (err) {
           Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, instantané PRODUCT_IMAGE ${imageEvent.objectId} : erreur (${(err as Error)?.message ?? err}).`);
+        }
+      }
+
+      // Disponibilités (lot 4) : section absente sans la portée stock:read → stock de la boutique inchangé
+      for (const item of page.availability ?? []) {
+        try {
+          await this.applyAvailability(input, item);
+        } catch (err) {
+          Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, instantané AVAILABILITY : erreur (${(err as Error)?.message ?? err}).`);
         }
       }
 

@@ -36,6 +36,12 @@ export interface IProduct extends Document {
   imageVersion?: number | null;
   /** ETag reçu lors du dernier téléchargement réussi (lot 3, J9) : envoyé en If-None-Match. */
   imageETag?: string | null;
+  /**
+   * Instant de calcul (`computedAt`) de la dernière disponibilité GestStock appliquée à `stock` et `inStock` (lot 4).
+   * `null` : stock géré par la boutique (produit indépendant, ou liaison sans portée `stock:read`). Sert de garde
+   * d'ordre (une disponibilité plus ancienne est ignorée) et permet d'afficher une disponibilité périmée.
+   */
+  availabilityAt?: Date | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -68,6 +74,7 @@ const productSchema = new Schema<IProduct>(
     imageSha256:   { type: String, default: null },
     imageVersion:  { type: Number, min: 0, default: null },
     imageETag:     { type: String, default: null },
+    availabilityAt: { type: Date, default: null },
   },
   { timestamps: true }
 );

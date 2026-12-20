@@ -424,6 +424,24 @@ describe('Client HTTP GestStock', () => {
     expect(header(fetchMock.mock.calls[3][1], 'content-type')).toBe('application/json');
   });
 
+  // --- Instantané : section availability (lot 4, v17-D1) ----------------------------------------------------
+
+  it('instantané : section availability rendue si présente, null si GestStock l’omet (liaison sans stock:read)', async () => {
+    const link = credentials();
+    const base = { asOfSeq: 4, currency: 'XOF', categories: [], products: [], productImages: [], nextPageToken: null };
+    const item = { productId: randomUUID(), available: 3, perWarehouse: [], computedAt: '2026-12-20T10:00:00Z' };
+    fetchMock
+      .mockResolvedValueOnce(tokenResponse())
+      .mockResolvedValueOnce(json(200, { ...base, availability: [item] }))
+      .mockResolvedValueOnce(json(200, base));
+
+    const withScope = await client.getSnapshot(link);
+    expect(String(fetchMock.mock.calls[1][0])).toBe(`${BASE}/catalog/snapshot`);
+    expect(withScope.availability).toEqual([item]);
+    expect((await client.getSnapshot(link, 'page-2')).availability).toBeNull();
+    expect(String(fetchMock.mock.calls[2][0])).toBe(`${BASE}/catalog/snapshot?pageToken=page-2`);
+  });
+
   // --- Rotation du secret (G14, v14-D6 : une seule étape, POST /link/secret) ------------------------------------
 
   it('rotation : POST /link/secret avec le jeton de la liaison ; nouveau secret et fin de validité de l’ancien rendus', async () => {

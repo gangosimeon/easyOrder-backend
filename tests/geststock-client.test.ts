@@ -706,6 +706,47 @@ describe('Client HTTP GestStock', () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 
+  // --- Recherche pour le rapprochement (G23, catalog:match) -------------------------------------------------
+
+  function catalogProduct(overrides: Record<string, unknown> = {}) {
+    return {
+      id: '3c1d2a4e-5b6f-4a7b-8c9d-0e1f2a3b4c5d', sku: 'RIZ-25', name: 'Riz parfumé 25 kg', description: null,
+      categoryId: '9a8b7c6d-5e4f-4a3b-9c1d-2e3f4a5b6c7d', unit: 'UNIT', referencePrice: '18500.00', active: true, version: 7,
+      ...overrides,
+    };
+  }
+
+  it('recherche : GET /catalog/products/search?q=&limit= ; produits lus, prix en nombre', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, { items: [catalogProduct({ description: 'Sac' })] }));
+    const items = await client.searchCatalogProducts(link, '  riz 25 ', 30);
+    const url = new URL(String(fetchMock.mock.calls[1][0]));
+    expect(`${url.origin}${url.pathname}`).toBe(`${BASE}/catalog/products/search`);
+    expect(url.searchParams.get('q')).toBe('riz 25');
+    expect(url.searchParams.get('limit')).toBe('30');
+    expect(items).toEqual([{
+      id: '3c1d2a4e-5b6f-4a7b-8c9d-0e1f2a3b4c5d', sku: 'RIZ-25', name: 'Riz parfumé 25 kg', description: 'Sac',
+      categoryId: '9a8b7c6d-5e4f-4a3b-9c1d-2e3f4a5b6c7d', unit: 'UNIT', referencePrice: 18500, version: 7,
+    }]);
+  });
+
+  it('recherche : terme trop court ou trop long, limite hors bornes → refus sans appel', async () => {
+    const link = credentials();
+    await expect(client.searchCatalogProducts(link, ' r ')).rejects.toThrow(RangeError);
+    await expect(client.searchCatalogProducts(link, 'x'.repeat(101))).rejects.toThrow(RangeError);
+    await expect(client.searchCatalogProducts(link, 'riz', 51)).rejects.toThrow(RangeError);
+    await expect(client.searchCatalogProducts(link, 'riz\u0007')).rejects.toThrow(RangeError);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('recherche : réponse hors contrat → PROTOCOL ; 403 INSUFFICIENT_SCOPE → REJECTED avec le code', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, { items: [catalogProduct({ referencePrice: 18500 })] }));
+    expect(await failure(client.searchCatalogProducts(link, 'riz'))).toMatchObject({ kind: 'PROTOCOL' });
+    fetchMock.mockResolvedValueOnce(problem(403, 'INSUFFICIENT_SCOPE'));
+    expect(await failure(client.searchCatalogProducts(link, 'riz'))).toMatchObject({ kind: 'REJECTED', details: { code: 'INSUFFICIENT_SCOPE' } });
+  });
+
   // --- companyName (J5, G15) ----------------------------------------------------------------------------
 
   it('companyName : lu dans l’échange du code, GET /link et la révocation', async () => {

@@ -253,6 +253,21 @@ export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,100}$/;
 /** Identifiant GestStock sous forme canonique 8-4-4-4-12. */
 const CANONICAL_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
 
+/** Produit GestStock renvoyé par la recherche (schéma `Product` du contrat, prix en nombre ; produits actifs seulement). */
+export interface CatalogProductView {
+  id: string;
+  sku: string;
+  name: string;
+  description: string | null;
+  categoryId: string;
+  unit: string;
+  referencePrice: number;
+  version: number;
+}
+
+/** Résultats par recherche (contrat : 1 à 50, 20 par défaut). */
+export const MAX_SEARCH_RESULTS = 50;
+
 /**
  * Corps de `POST /online-orders` (G28), figé dans la commande JCMB à sa création : renvoyé à l'identique à chaque
  * tentative (GestStock répond 409 IDEMPOTENCY_KEY_REUSED si le corps change pour le même `externalOrderId`).
@@ -614,6 +629,34 @@ export class GeststockClient {
     }
     const httpResult: HttpResult = { status: result.status, headers: result.headers, body: result.body };
     throw linkFailure(httpResult, credentials.linkId, this);
+  }
+
+  // --- Recherche pour le rapprochement (G23) -------------------------------------------------------------------
+
+  /**
+   * Produits actifs de l'entreprise dont le sku ou le nom contient `q` (`GET /catalog/products/search`, portée
+   * `catalog:match`). `q` : 2 à 100 caractères après suppression des blancs de bord, sans caractère de contrôle ;
+   * sinon `RangeError` sans appel. Aucune association n'est créée chez GestStock.
+   */
+  async searchCatalogProducts(credentials: LinkCredentials, q: string, limit = 20): Promise<CatalogProductView[]> {
+    const term = q.trim();
+    const length = Array.from(term).length;
+    if (length < 2 || length > 100 || /\p{Cc}/u.test(term)) throw new RangeError('Terme de recherche hors du contrat.');
+    if (!Number.isInteger(limit) || limit < 1 || limit > MAX_SEARCH_RESULTS) throw new RangeError('Limite de recherche hors du contrat.');
+    const params = new URLSearchParams({ q: term, limit: String(limit) });
+    const result = await this.withLinkToken(
+      credentials,
+      (token) => ({ method: 'GET', headers: bearer(token) }),
+      `/catalog/products/search?${params}`
+    );
+    if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
+    const items = (result.body as { items?: unknown } | undefined)?.items;
+    if (!Array.isArray(items)) throw protocol('GET /catalog/products/search');
+    return items.map((item) => {
+      const parsed = catalogProduct(item);
+      if (!parsed) throw protocol('GET /catalog/products/search');
+      return parsed;
+    });
   }
 
   // --- Prix de la liaison (G22 ; D2) ---------------------------------------------------------------------------
@@ -1125,6 +1168,33 @@ export function parseChannelPrice(raw: unknown): ChannelPriceView | null {
     approved,
     pending,
     referenceChangedSinceApproval: view.referenceChangedSinceApproval,
+  };
+}
+
+/** `Product` du contrat (recherche) ; `null` si un champ est absent ou hors format. */
+function catalogProduct(raw: unknown): CatalogProductView | null {
+  const item = raw as Record<string, unknown> | null | undefined;
+  if (!item || typeof item !== 'object') return null;
+  const referencePrice = decimalValue(item.referencePrice);
+  const text = (value: unknown, max: number): value is string => typeof value === 'string' && value.length <= max;
+  if (
+    typeof item.id !== 'string' || !CANONICAL_UUID.test(item.id) ||
+    typeof item.categoryId !== 'string' || !CANONICAL_UUID.test(item.categoryId) ||
+    !text(item.sku, 50) || !text(item.name, 200) || !text(item.unit, 32) || referencePrice === null ||
+    !(item.description === null || item.description === undefined || text(item.description, 1000)) ||
+    typeof item.version !== 'number' || !Number.isInteger(item.version) || item.version < 0
+  ) {
+    return null;
+  }
+  return {
+    id: item.id.toLowerCase(),
+    sku: item.sku,
+    name: item.name,
+    description: typeof item.description === 'string' ? item.description : null,
+    categoryId: item.categoryId.toLowerCase(),
+    unit: item.unit,
+    referencePrice,
+    version: item.version,
   };
 }
 

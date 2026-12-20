@@ -5,6 +5,9 @@ export interface IExternalRef {
   source: string;
   id: string;
   version: number;
+  /** Rapprochement assisté (J11) : instant et auteur de l'association d'un produit de la boutique. Absent si importé. */
+  matchedAt?: Date;
+  matchedBy?: string;
 }
 
 /** Dernière proposition de prix de la boutique, si elle n'est pas le prix approuvé. */
@@ -69,6 +72,12 @@ export interface IProduct extends Document {
    * prix jamais lu.
    */
   channelPrice?: IChannelPrice | null;
+  /**
+   * Fiche importée par la synchronisation puis remplacée par un produit de la boutique lors d'un rapprochement (J11) :
+   * produit qui a repris la liaison, et liaison retirée de cette fiche (masquée, jamais supprimée), rendue au détachement.
+   */
+  mergedInto?: mongoose.Types.ObjectId | null;
+  mergedExternal?: IExternalRef | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -78,6 +87,8 @@ const externalRefSchema = new Schema<IExternalRef>(
     source:  { type: String, required: true },
     id:      { type: String, required: true },
     version: { type: Number, required: true, min: 0 },
+    matchedAt: { type: Date },
+    matchedBy: { type: String },
   },
   { _id: false }
 );
@@ -128,6 +139,8 @@ const productSchema = new Schema<IProduct>(
     imageETag:     { type: String, default: null },
     availabilityAt: { type: Date, default: null },
     channelPrice:  { type: channelPriceSchema, default: null },
+    mergedInto:    { type: Schema.Types.ObjectId, ref: 'Product', default: undefined },
+    mergedExternal: { type: externalRefSchema, default: undefined },
   },
   { timestamps: true }
 );
@@ -142,6 +155,9 @@ productSchema.index(
   { shopId: 1, 'external.source': 1, 'external.id': 1 },
   { unique: true, partialFilterExpression: { 'external.source': { $exists: true } } }
 );
+
+// Fiche importée remplacée par un rapprochement (J11) : retrouvée au détachement.
+productSchema.index({ shopId: 1, mergedInto: 1 }, { partialFilterExpression: { mergedInto: { $exists: true } } });
 
 const Product: Model<IProduct> =
   mongoose.models.Product ?? mongoose.model<IProduct>('Product', productSchema);

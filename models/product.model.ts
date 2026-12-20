@@ -7,6 +7,27 @@ export interface IExternalRef {
   version: number;
 }
 
+/** Dernière proposition de prix de la boutique, si elle n'est pas le prix approuvé. */
+export interface IChannelPricePending {
+  proposalId: string;
+  price: number;
+  status: 'PROPOSED' | 'REJECTED' | 'SUPERSEDED' | 'WITHDRAWN';
+  rejectionReason: string | null;
+}
+
+export interface IChannelPrice {
+  approvedPrice: number | null;
+  /** Rang de la proposition approuvée (`priceVersion`) : garde d'ordre, et version envoyée avec une commande. */
+  approvedVersion: number | null;
+  approvedAt: Date | null;
+  currency: string | null;
+  referencePrice: number;
+  referenceVersion: number;
+  referenceChangedSinceApproval: boolean;
+  pending: IChannelPricePending | null;
+  syncedAt: Date;
+}
+
 export interface IProduct extends Document {
   shopId: Types.ObjectId;
   categoryId: Types.ObjectId;
@@ -42,6 +63,12 @@ export interface IProduct extends Document {
    * d'ordre (une disponibilité plus ancienne est ignorée) et permet d'afficher une disponibilité périmée.
    */
   availabilityAt?: Date | null;
+  /**
+   * Prix de la liaison GestStock (lot 3, G22 ; D2), recopié par la synchronisation et les propositions ; jamais écrit
+   * par l'API boutique. Seul `approvedPrice` est commercialisable : il devient `price`. `null` : produit indépendant ou
+   * prix jamais lu.
+   */
+  channelPrice?: IChannelPrice | null;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -51,6 +78,31 @@ const externalRefSchema = new Schema<IExternalRef>(
     source:  { type: String, required: true },
     id:      { type: String, required: true },
     version: { type: Number, required: true, min: 0 },
+  },
+  { _id: false }
+);
+
+const channelPricePendingSchema = new Schema<IChannelPricePending>(
+  {
+    proposalId:      { type: String, required: true },
+    price:           { type: Number, required: true, min: 0 },
+    status:          { type: String, required: true, enum: ['PROPOSED', 'REJECTED', 'SUPERSEDED', 'WITHDRAWN'] },
+    rejectionReason: { type: String, default: null },
+  },
+  { _id: false }
+);
+
+const channelPriceSchema = new Schema<IChannelPrice>(
+  {
+    approvedPrice:    { type: Number, min: 0, default: null },
+    approvedVersion:  { type: Number, min: 0, default: null },
+    approvedAt:       { type: Date, default: null },
+    currency:         { type: String, default: null },
+    referencePrice:   { type: Number, required: true, min: 0 },
+    referenceVersion: { type: Number, required: true, min: 0 },
+    referenceChangedSinceApproval: { type: Boolean, default: false },
+    pending:          { type: channelPricePendingSchema, default: null },
+    syncedAt:         { type: Date, required: true },
   },
   { _id: false }
 );
@@ -75,6 +127,7 @@ const productSchema = new Schema<IProduct>(
     imageVersion:  { type: Number, min: 0, default: null },
     imageETag:     { type: String, default: null },
     availabilityAt: { type: Date, default: null },
+    channelPrice:  { type: channelPriceSchema, default: null },
   },
   { timestamps: true }
 );

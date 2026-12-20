@@ -324,6 +324,11 @@ export function linkCredentials(shopId: string, linkId: string): LinkCredentials
   return credentials(shopId, linkId);
 }
 
+/** Erreur du client GestStock traduite en code stable pour l'écran ; exportée pour les routes des prix. */
+export function geststockRouteError(error: unknown, context: string): GeststockRouteError {
+  return fromGeststock(error, context);
+}
+
 function credentials(shopId: string, linkId: string): LinkCredentials {
   return {
     linkId,

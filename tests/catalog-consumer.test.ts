@@ -456,7 +456,7 @@ describe('CatalogConsumerService (lot 3, J7b)', () => {
       expect(state?.status).toBe('IDLE');
     });
 
-    it('CHANNEL_PRICE → curseur avancé, statut IDLE', async () => {
+    it('CHANNEL_PRICE illisible → ignoré, curseur avancé, statut IDLE', async () => {
       const shopId = await createShopId();
       const { linkId, input } = makeTest();
       const { service } = makeService([{
@@ -1594,6 +1594,109 @@ describe('CatalogConsumerService (lot 3, J7b)', () => {
       const after = await Product.findOne({ shopId, 'external.id': prodId }).lean();
       expect(after).toMatchObject({ stock: 6, inStock: true });
       expect(after?.availabilityAt ?? null).toBeNull();
+    });
+  });
+
+  // --- Prix de la liaison (lot 3, G22 ; D2) -----------------------------------------------------------
+
+  describe('Prix de la liaison (CHANNEL_PRICE)', () => {
+    async function syncedProduct(shopId: string): Promise<string> {
+      const catId = 'cat-cp-' + new mongoose.Types.ObjectId().toString();
+      const prodId = new mongoose.Types.ObjectId().toString();
+      const cat = await Category.create({ shopId, name: 'CatCp ' + catId, normalizedName: 'catcp' + catId,
+        external: { source: 'geststock', id: catId, version: 1 } });
+      await Product.create({ shopId, categoryId: cat._id, name: 'Produit', price: 1000, externalPrice: 1000,
+        external: { source: 'geststock', id: prodId, version: 1 } });
+      return prodId;
+    }
+
+    function priceData(productId: string, approvedVersion: number | null, price = '1200.00') {
+      return {
+        productId, referencePrice: '1000.00', referenceVersion: 1,
+        approved: approvedVersion === null ? null : { price, currency: 'XOF', priceVersion: approvedVersion, approvedAt: '2026-12-20T08:00:00Z' },
+        pending: null, referenceChangedSinceApproval: false,
+      };
+    }
+
+    function priceEvent(seq: number, productId: string, data: unknown) {
+      return { seq, type: 'CHANNEL_PRICE', objectId: productId, version: seq, operation: 'UPSERT' as const, occurredAt: '2026-12-20T10:00:00Z', data: data as Record<string, unknown> };
+    }
+
+    it('événement CHANNEL_PRICE → prix approuvé et version recopiés ; prix affiché = prix approuvé', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const prodId = await syncedProduct(shopId);
+      const { service } = makeService([{ items: [priceEvent(2, prodId, priceData(prodId, 3))], hasMore: false, lastSeq: 2 }]);
+      await service.consume(input(shopId));
+      const prod = await Product.findOne({ shopId, 'external.id': prodId }).lean();
+      expect(prod?.price).toBe(1200);
+      expect(prod?.channelPrice).toMatchObject({ approvedPrice: 1200, approvedVersion: 3, currency: 'XOF' });
+      expect((await SyncState.findOne({ linkId }).lean())).toMatchObject({ after: 2, status: 'IDLE' });
+    });
+
+    it('version approuvée plus ancienne → ignorée', async () => {
+      const shopId = await createShopId();
+      const { input } = makeTest();
+      const prodId = await syncedProduct(shopId);
+      const { service } = makeService([{ items: [
+        priceEvent(1, prodId, priceData(prodId, 4, '1500.00')),
+        priceEvent(2, prodId, priceData(prodId, 2, '1100.00')),
+      ], hasMore: false, lastSeq: 2 }]);
+      await service.consume(input(shopId));
+      expect((await Product.findOne({ shopId, 'external.id': prodId }).lean())?.price).toBe(1500);
+    });
+
+    it('instantané → prix relus par GET /prices (lots de 100) pour les produits GestStock de la boutique', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const catId = 'cat-cps-' + new mongoose.Types.ObjectId().toString();
+      const ids = Array.from({ length: 101 }, () => new mongoose.Types.ObjectId().toString());
+      await SyncState.create({ linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED' });
+      const getChannelPrices = vi.fn(async (_creds: unknown, productIds: string[]) =>
+        productIds.map((id) => ({
+          productId: id, referencePrice: 300, referenceVersion: 1,
+          approved: { price: 350, currency: 'XOF', priceVersion: 1, approvedAt: new Date('2026-12-20T08:00:00Z') },
+          pending: null, referenceChangedSinceApproval: false,
+        })));
+      const client = {
+        getCatalogChanges: vi.fn(),
+        acknowledgeChanges: vi.fn(async (_c: unknown, seq: number) => ({ acknowledgedSeq: seq })),
+        getSnapshot: vi.fn(async () => ({
+          asOfSeq: 5, currency: 'XOF',
+          categories: [{ id: catId, name: 'Boissons ' + catId, version: 1 }],
+          products: ids.map((id) => ({ id, name: 'Eau ' + id, categoryId: catId, referencePrice: '300.00', unit: 'u', version: 1 })),
+          productImages: [], availability: null, nextPageToken: null,
+        })),
+        getChannelPrices,
+      } as unknown as GeststockClient;
+      await new CatalogConsumerService(client).consume(input(shopId));
+      expect(getChannelPrices).toHaveBeenCalledTimes(2);
+      expect(getChannelPrices.mock.calls[0][1]).toHaveLength(100);
+      expect(getChannelPrices.mock.calls[1][1]).toHaveLength(1);
+      expect(await Product.countDocuments({ shopId, 'channelPrice.approvedVersion': 1, price: 350 })).toBe(101);
+      expect((await SyncState.findOne({ linkId }).lean())).toMatchObject({ after: 5, status: 'IDLE' });
+    });
+
+    it('instantané : relecture des prix en échec → instantané tout de même terminé', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      const catId = 'cat-cpf-' + new mongoose.Types.ObjectId().toString();
+      const prodId = new mongoose.Types.ObjectId().toString();
+      await SyncState.create({ linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED' });
+      const client = {
+        getCatalogChanges: vi.fn(),
+        acknowledgeChanges: vi.fn(async (_c: unknown, seq: number) => ({ acknowledgedSeq: seq })),
+        getSnapshot: vi.fn(async () => ({
+          asOfSeq: 3, currency: 'XOF',
+          categories: [{ id: catId, name: 'Cat ' + catId, version: 1 }],
+          products: [{ id: prodId, name: 'Eau', categoryId: catId, referencePrice: '300.00', unit: 'u', version: 1 }],
+          productImages: [], availability: null, nextPageToken: null,
+        })),
+        getChannelPrices: vi.fn(async () => { throw new Error('GestStock indisponible'); }),
+      } as unknown as GeststockClient;
+      await new CatalogConsumerService(client).consume(input(shopId));
+      expect((await SyncState.findOne({ linkId }).lean())).toMatchObject({ after: 3, status: 'IDLE' });
+      expect((await Product.findOne({ shopId, 'external.id': prodId }).lean())?.price).toBe(300);
     });
   });
 });

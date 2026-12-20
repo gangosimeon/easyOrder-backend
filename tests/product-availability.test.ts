@@ -49,10 +49,10 @@ describe('Stock des produits synchronisés avec GestStock (lot 4)', () => {
   it.each(['ACTIVE', 'SUSPENDED'] as const)('disponibilité GestStock et liaison %s : stock et inStock ignorés, autres champs appliqués', async (link) => {
     const { shop, productId } = await setup({ link, availabilityAt: new Date('2026-12-20T10:00:00Z') });
 
-    const response = await put(shop.token, productId, { stock: 99, inStock: false, price: 350, promotion: 10 });
+    const response = await put(shop.token, productId, { stock: 99, inStock: false, name: 'Eau minérale', description: 'Bouteille 1,5 L' });
 
     expect(response.status).toBe(200);
-    expect(await Product.findById(productId).lean()).toMatchObject({ stock: 12, inStock: true, price: 350, promotion: 10 });
+    expect(await Product.findById(productId).lean()).toMatchObject({ stock: 12, inStock: true, name: 'Eau minérale', description: 'Bouteille 1,5 L' });
   });
 
   it('liaison révoquée : le stock redevient géré par la boutique', async () => {

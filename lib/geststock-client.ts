@@ -216,6 +216,43 @@ export interface SnapshotPage {
   nextPageToken: string | null;
 }
 
+/** Statuts d'une proposition de prix qui n'est pas le prix approuvé (`ChannelPrice.pending.status`). */
+export const PRICE_PROPOSAL_STATUSES = ['PROPOSED', 'REJECTED', 'SUPERSEDED', 'WITHDRAWN'] as const;
+export type PriceProposalStatus = (typeof PRICE_PROPOSAL_STATUSES)[number];
+
+/**
+ * Prix d'un produit pour la liaison (`ChannelPrice` du contrat, G22 ; D2) : prix de référence GestStock et sa version,
+ * dernier prix approuvé (seul commercialisable) et dernière proposition de la boutique. Montants convertis en nombres
+ * (deux décimales au plus dans le contrat).
+ */
+export interface ChannelPriceView {
+  productId: string;
+  referencePrice: number;
+  /** Version du prix de référence (`product.version`) : `basedOnReferenceVersion` d'une proposition. */
+  referenceVersion: number;
+  approved: { price: number; currency: string; priceVersion: number; approvedAt: Date } | null;
+  pending: { proposalId: string; price: number; status: PriceProposalStatus; rejectionReason: string | null } | null;
+  referenceChangedSinceApproval: boolean;
+}
+
+/** Proposition de prix envoyée à GestStock (`POST /prices/proposals`). */
+export interface PriceProposalInput {
+  productId: string;
+  price: number;
+  currency: string;
+  basedOnReferenceVersion: number;
+  note?: string;
+}
+
+/** Identifiants de produits par appel de `GET /prices` (contrat : 1 à 100). */
+export const MAX_PRICE_PRODUCTS = 100;
+
+/** `Idempotency-Key` du contrat : 8 à 100 caractères, lettres, chiffres, `. _ : -`. */
+export const IDEMPOTENCY_KEY_PATTERN = /^[A-Za-z0-9._:-]{8,100}$/;
+
+/** Identifiant GestStock sous forme canonique 8-4-4-4-12. */
+const CANONICAL_UUID = /^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/;
+
 /** Page de résultats de `GET /catalog/changes`. */
 export interface CatalogChangePage {
   items: CatalogChangeEvent[];
@@ -548,6 +585,73 @@ export class GeststockClient {
     }
     const httpResult: HttpResult = { status: result.status, headers: result.headers, body: result.body };
     throw linkFailure(httpResult, credentials.linkId, this);
+  }
+
+  // --- Prix de la liaison (G22 ; D2) ---------------------------------------------------------------------------
+
+  /**
+   * Prix de la liaison pour ces produits (`GET /prices?productIds=…`, portée `catalog:read`) ; produits introuvables
+   * omis par GestStock. Aucun identifiant : aucun appel. Plus de {@link MAX_PRICE_PRODUCTS} : à découper par l'appelant.
+   */
+  async getChannelPrices(credentials: LinkCredentials, productIds: string[]): Promise<ChannelPriceView[]> {
+    if (productIds.length === 0) return [];
+    if (productIds.length > MAX_PRICE_PRODUCTS) {
+      throw new RangeError(`Au plus ${MAX_PRICE_PRODUCTS} produits par lecture des prix.`);
+    }
+    const params = new URLSearchParams({ productIds: productIds.join(',') });
+    const result = await this.withLinkToken(credentials, (token) => ({ method: 'GET', headers: bearer(token) }), `/prices?${params}`);
+    if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
+    const items = (result.body as { items?: unknown } | undefined)?.items;
+    if (!Array.isArray(items)) throw protocol('GET /prices');
+    return items.map((item) => {
+      const parsed = parseChannelPrice(item);
+      if (!parsed) throw protocol('GET /prices');
+      return parsed;
+    });
+  }
+
+  /**
+   * Proposition de prix (`POST /prices/proposals`, portée `price:propose`, en-tête `Idempotency-Key`). `created` :
+   * `false` si GestStock renvoie la réponse enregistrée d'une requête rejouée (même clé, même requête). Refus :
+   * `REJECTED` avec le code du contrat (`PRICE_VERSION_MISMATCH`, `PRODUCT_ARCHIVED`, `IDEMPOTENCY_KEY_REUSED`…).
+   */
+  async proposePrice(
+    credentials: LinkCredentials,
+    input: PriceProposalInput,
+    idempotencyKey: string,
+  ): Promise<{ created: boolean; price: ChannelPriceView }> {
+    if (!IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) throw new RangeError('Idempotency-Key hors du format du contrat.');
+    const body: Record<string, unknown> = {
+      productId: input.productId,
+      price: decimalText(input.price),
+      currency: input.currency,
+      basedOnReferenceVersion: input.basedOnReferenceVersion,
+    };
+    if (input.note !== undefined) body.note = input.note;
+    const result = await this.withLinkToken(
+      credentials,
+      (token) => ({
+        method: 'POST',
+        headers: { ...bearer(token), 'content-type': 'application/json', 'idempotency-key': idempotencyKey },
+        body: JSON.stringify(body),
+      }),
+      '/prices/proposals'
+    );
+    if (result.status !== 200 && result.status !== 201) throw linkFailure(result, credentials.linkId, this);
+    const price = parseChannelPrice(result.body);
+    if (!price) throw protocol('POST /prices/proposals');
+    return { created: result.status === 201, price };
+  }
+
+  /** Retrait d'une proposition encore en attente (`DELETE /prices/proposals/{id}`, portée `price:propose`, G25). */
+  async withdrawPriceProposal(credentials: LinkCredentials, proposalId: string): Promise<void> {
+    if (!CANONICAL_UUID.test(proposalId)) throw new RangeError('Identifiant de proposition non canonique.');
+    const result = await this.withLinkToken(
+      credentials,
+      (token) => ({ method: 'DELETE', headers: bearer(token) }),
+      `/prices/proposals/${proposalId}`
+    );
+    if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
   }
 
   // --- Rotation du secret (G14, J12.2) -------------------------------------------------------------------------
@@ -884,6 +988,74 @@ function companyName(value: unknown): string | null {
   const cleaned = value.replace(CONTROL_CHARACTERS, '').trim();
   if (!cleaned) return null;
   return Array.from(cleaned).slice(0, COMPANY_NAME_MAX_LENGTH).join('').trimEnd();
+}
+
+/** Montant décimal du contrat (`"6000.00"` : 12 chiffres et 2 décimales au plus) → nombre ; sinon `null`. */
+function decimalValue(value: unknown): number | null {
+  if (typeof value !== 'string' || !/^[0-9]{1,12}(\.[0-9]{1,2})?$/.test(value)) return null;
+  return Number(value);
+}
+
+/** Montant envoyé à GestStock, deux décimales (`7000` → `"7000.00"`). */
+function decimalText(value: number): string {
+  return value.toFixed(2);
+}
+
+/**
+ * `ChannelPrice` du contrat (réponse de `GET /prices`, de `POST /prices/proposals`, ou valeur d'un événement
+ * `CHANNEL_PRICE`) ; `null` si une donnée est absente ou hors format. Exporté pour le consommateur du flux.
+ */
+export function parseChannelPrice(raw: unknown): ChannelPriceView | null {
+  const view = raw as Record<string, unknown> | null | undefined;
+  if (!view || typeof view !== 'object') return null;
+  const nonNegativeInteger = (value: unknown): value is number => typeof value === 'number' && Number.isInteger(value) && value >= 0;
+  const referencePrice = decimalValue(view.referencePrice);
+  if (typeof view.productId !== 'string' || !view.productId || referencePrice === null || !nonNegativeInteger(view.referenceVersion)) {
+    return null;
+  }
+  if (typeof view.referenceChangedSinceApproval !== 'boolean') return null;
+
+  let approved: ChannelPriceView['approved'] = null;
+  if (view.approved !== null && view.approved !== undefined) {
+    const a = view.approved as Record<string, unknown>;
+    const price = decimalValue(a.price);
+    const approvedAt = typeof a.approvedAt === 'string' ? new Date(a.approvedAt) : null;
+    if (
+      typeof a !== 'object' || price === null || typeof a.currency !== 'string' || !/^[A-Z]{3}$/.test(a.currency) ||
+      !nonNegativeInteger(a.priceVersion) || !approvedAt || Number.isNaN(approvedAt.getTime())
+    ) {
+      return null;
+    }
+    approved = { price, currency: a.currency, priceVersion: a.priceVersion, approvedAt };
+  }
+
+  let pending: ChannelPriceView['pending'] = null;
+  if (view.pending !== null && view.pending !== undefined) {
+    const p = view.pending as Record<string, unknown>;
+    const price = decimalValue(p.price);
+    if (
+      typeof p !== 'object' || typeof p.proposalId !== 'string' || !p.proposalId || price === null ||
+      !PRICE_PROPOSAL_STATUSES.includes(p.status as PriceProposalStatus) ||
+      !(p.rejectionReason === null || p.rejectionReason === undefined || typeof p.rejectionReason === 'string')
+    ) {
+      return null;
+    }
+    pending = {
+      proposalId: p.proposalId,
+      price,
+      status: p.status as PriceProposalStatus,
+      rejectionReason: typeof p.rejectionReason === 'string' ? p.rejectionReason.slice(0, 500) : null,
+    };
+  }
+
+  return {
+    productId: view.productId,
+    referencePrice,
+    referenceVersion: view.referenceVersion,
+    approved,
+    pending,
+    referenceChangedSinceApproval: view.referenceChangedSinceApproval,
+  };
 }
 
 /** Motif libre, tel que reçu (valeur inconnue tolérée), borné à la limite du modèle J2 sans jamais échouer. */

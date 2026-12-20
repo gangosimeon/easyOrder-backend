@@ -2,13 +2,14 @@ import { randomUUID } from 'node:crypto';
 import type mongoose from 'mongoose';
 
 import type { CatalogChangeEvent, CatalogChangePage, ProductImageResult, SnapshotPage } from '@/lib/geststock-client';
-import { GeststockClient, GeststockError, LinkCredentials } from '@/lib/geststock-client';
+import { GeststockClient, GeststockError, LinkCredentials, parseChannelPrice } from '@/lib/geststock-client';
 import { Logger } from '@/lib/logger';
 import { normalizeName } from '@/lib/normalize';
 import Category from '@/models/category.model';
 import Product from '@/models/product.model';
 import SyncState from '@/models/syncstate.model';
 import { GeststockLinkRepository } from '@/repositories/geststock-link.repository';
+import { applyChannelPrice, refreshChannelPrices } from '@/services/channel-price.service';
 
 /**
  * Consommateur du flux de catalogue GestStock (lot 3, J7b ; contrat `GET /catalog/changes`,
@@ -27,7 +28,10 @@ import { GeststockLinkRepository } from '@/repositories/geststock-link.repositor
  *    curseur toujours avancé. Téléchargement différé dans `consumeImages()` (J9).
  *    AVAILABILITY (lot 4) : `stock`, `inStock` et `availabilityAt` du produit synchronisé, seulement si la
  *    disponibilité est plus récente que celle connue ; produit inconnu ou donnée illisible : ignoré, curseur avancé.
- *    CHANNEL_PRICE, ONLINE_ORDER_STATUS : curseur avancé.
+ *    CHANNEL_PRICE (lot 3, G22, D2) : prix de la liaison recopié (`channelPrice`), le prix approuvé devient `price` ;
+ *    version approuvée jamais en recul ; donnée illisible : ignorée, curseur avancé. Après un instantané (qui ne porte
+ *    pas les prix) : prix relus par `GET /prices`, un échec n'empêche pas de terminer l'instantané.
+ *    ONLINE_ORDER_STATUS : curseur avancé.
  * 9. Type inconnu : BLOCKED/UNKNOWN_EVENT, curseur arrêté.
  * 10. `price` : posé seulement à la création ; `externalPrice` mis à jour à chaque version.
  * 11. Accusé de réception (`POST /catalog/changes/ack`) : après le dernier curseur sauvegardé ;
@@ -48,7 +52,7 @@ const LEASE_DURATION_MS = 30_000;
 const RETRY_DELAY_MS = 5 * 60_000;
 
 /** Types dont le curseur avance sans traitement (lots futurs ou déjà gérés ailleurs). */
-const SKIP_TYPES = new Set(['CHANNEL_PRICE', 'ONLINE_ORDER_STATUS']);
+const SKIP_TYPES = new Set(['ONLINE_ORDER_STATUS']);
 
 /** Statuts terminaux : aucun appel GestStock (hors SNAPSHOT_REQUIRED géré par consumeSnapshot). */
 const TERMINAL_STATUSES = new Set(['CURSOR_AHEAD', 'PAUSED']);
@@ -225,7 +229,8 @@ export class CatalogConsumerService {
     const products      = page.items.filter((e) => e.type === 'PRODUCT');
     const productImages = page.items.filter((e) => e.type === 'PRODUCT_IMAGE');
     const availability  = page.items.filter((e) => e.type === 'AVAILABILITY');
-    const others        = page.items.filter((e) => !['CATEGORY', 'PRODUCT', 'PRODUCT_IMAGE', 'AVAILABILITY'].includes(e.type));
+    const prices        = page.items.filter((e) => e.type === 'CHANNEL_PRICE');
+    const others        = page.items.filter((e) => !['CATEGORY', 'PRODUCT', 'PRODUCT_IMAGE', 'AVAILABILITY', 'CHANNEL_PRICE'].includes(e.type));
 
     // CATEGORY en premier (les PRODUCT en dépendent)
     for (const event of categories) {
@@ -286,6 +291,21 @@ export class CatalogConsumerService {
       }
     }
 
+    // CHANNEL_PRICE (lot 3, G22) : après les produits ; donnée illisible ignorée, curseur avancé
+    for (const event of prices) {
+      if (event.operation !== 'UPSERT' || !event.data) continue;
+      const price = parseChannelPrice(event.data);
+      if (!price) {
+        Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, seq ${event.seq} (CHANNEL_PRICE) : prix illisible, ignoré.`);
+        continue;
+      }
+      try {
+        await applyChannelPrice(input.shopId, price);
+      } catch (err) {
+        Logger.warn(`Consommateur GestStock — liaison ${input.linkId}, seq ${event.seq} (CHANNEL_PRICE) : erreur (${(err as Error)?.message ?? err}).`);
+      }
+    }
+
     // Autres types
     for (const event of others) {
       if (!SKIP_TYPES.has(event.type)) {
@@ -295,7 +315,7 @@ export class CatalogConsumerService {
         });
         return false;
       }
-      // Type connu non traité ici (CHANNEL_PRICE, etc.) : curseur avancé.
+      // Type connu non traité ici (ONLINE_ORDER_STATUS) : curseur avancé.
     }
 
     return true;
@@ -806,6 +826,13 @@ export class CatalogConsumerService {
         await Category.deleteOne({ _id: cat._id });
         Logger.info(`Consommateur GestStock — liaison ${input.linkId} : réconciliation catégorie ${cat._id} supprimée (absente du snapshot).`);
       }
+    }
+
+    // Prix de la liaison (lot 3, G22) : absents de l'instantané, relus ; un échec n'empêche pas de terminer l'instantané
+    try {
+      await refreshChannelPrices(this.client, input);
+    } catch (err) {
+      Logger.warn(`Consommateur GestStock — liaison ${input.linkId} : relecture des prix après l'instantané échouée (${(err as Error)?.message ?? err}) ; prix mis à jour aux prochains événements CHANNEL_PRICE.`);
     }
 
     // D3 : curseur posé à asOfSeq ; statut IDLE ; blocage effacé

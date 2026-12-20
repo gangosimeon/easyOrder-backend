@@ -486,6 +486,128 @@ describe('Client HTTP GestStock', () => {
     expect(error.details.retryAfterSeconds).toBe(120);
   });
 
+  // --- Prix de la liaison (lot 3, G22 ; D2) -------------------------------------------------------------
+
+  function channelPrice(productId: string, overrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      productId,
+      referencePrice: '6000.00',
+      referenceVersion: 4,
+      approved: { price: '6500.00', currency: 'XOF', priceVersion: 2, approvedAt: '2026-12-01T09:00:00Z' },
+      pending: null,
+      referenceChangedSinceApproval: false,
+      ...overrides,
+    };
+  }
+
+  it('prix : GET /prices?productIds=… lu et converti (prix en nombres, dates en Date)', async () => {
+    const link = credentials();
+    const [a, b] = [randomUUID(), randomUUID()];
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, { items: [
+      channelPrice(a),
+      channelPrice(b, { approved: null, pending: { proposalId: randomUUID(), price: '700.50', status: 'REJECTED', rejectionReason: 'Trop bas' } }),
+    ] }));
+    const prices = await client.getChannelPrices(link, [a, b]);
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/prices?productIds=${a}%2C${b}`);
+    expect(init?.method).toBe('GET');
+    expect(prices[0]).toEqual({
+      productId: a, referencePrice: 6000, referenceVersion: 4,
+      approved: { price: 6500, currency: 'XOF', priceVersion: 2, approvedAt: new Date('2026-12-01T09:00:00Z') },
+      pending: null, referenceChangedSinceApproval: false,
+    });
+    expect(prices[1].approved).toBeNull();
+    expect(prices[1].pending).toMatchObject({ price: 700.5, status: 'REJECTED', rejectionReason: 'Trop bas' });
+  });
+
+  it('prix : aucun identifiant → aucun appel ; plus de 100 → refus sans appel', async () => {
+    const link = credentials();
+    expect(await client.getChannelPrices(link, [])).toEqual([]);
+    await expect(client.getChannelPrices(link, Array.from({ length: 101 }, () => randomUUID()))).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['items absent', {}],
+    ['prix de référence illisible', { items: [channelPrice('p', { referencePrice: 'beaucoup' })] }],
+    ['statut de proposition inconnu', { items: [channelPrice('p', { pending: { proposalId: 'x', price: '1.00', status: 'BIZARRE', rejectionReason: null } })] }],
+    ['version approuvée non entière', { items: [channelPrice('p', { approved: { price: '1.00', currency: 'XOF', priceVersion: 1.5, approvedAt: '2026-12-01T09:00:00Z' } })] }],
+  ])('prix : réponse invalide (%s) → erreur de protocole', async (_name, body) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, body));
+    expect((await failure(client.getChannelPrices(link, [randomUUID()]))).kind).toBe('PROTOCOL');
+  });
+
+  it('proposition : POST /prices/proposals, Idempotency-Key, corps exact ; 201 → créée', async () => {
+    const link = credentials();
+    const productId = randomUUID();
+    const proposalId = randomUUID();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(201, channelPrice(productId, {
+      pending: { proposalId, price: '7000.00', status: 'PROPOSED', rejectionReason: null },
+    })));
+    const result = await client.proposePrice(link, { productId, price: 7000, currency: 'XOF', basedOnReferenceVersion: 4, note: 'Prix boutique' }, 'jcmb-price-0001');
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/prices/proposals`);
+    expect(init?.method).toBe('POST');
+    expect(header(init, 'idempotency-key')).toBe('jcmb-price-0001');
+    expect(header(init, 'content-type')).toBe('application/json');
+    expect(JSON.parse(String(init?.body))).toEqual({ productId, price: '7000.00', currency: 'XOF', basedOnReferenceVersion: 4, note: 'Prix boutique' });
+    expect(result.created).toBe(true);
+    expect(result.price.pending).toMatchObject({ proposalId, price: 7000, status: 'PROPOSED' });
+  });
+
+  it('proposition : 200 (rejouée) → created false ; note absente non envoyée', async () => {
+    const link = credentials();
+    const productId = randomUUID();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, channelPrice(productId)));
+    const result = await client.proposePrice(link, { productId, price: 6999.5, currency: 'XOF', basedOnReferenceVersion: 4 }, 'jcmb-price-0002');
+    expect(result.created).toBe(false);
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({ productId, price: '6999.50', currency: 'XOF', basedOnReferenceVersion: 4 });
+  });
+
+  it.each([
+    ['clé trop courte', 'court'],
+    ['clé avec espace', 'cle invalide 123'],
+  ])('proposition : %s → refus sans appel', async (_name, key) => {
+    const link = credentials();
+    await expect(client.proposePrice(link, { productId: randomUUID(), price: 10, currency: 'XOF', basedOnReferenceVersion: 0 }, key)).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [422, 'PRICE_VERSION_MISMATCH', 'REJECTED'],
+    [409, 'IDEMPOTENCY_KEY_REUSED', 'REJECTED'],
+    [403, 'INSUFFICIENT_SCOPE', 'REJECTED'],
+    [404, 'PRODUCT_NOT_FOUND', 'REJECTED'],
+    [401, 'LINK_REVOKED', 'LINK_REVOKED'],
+  ])('proposition : %i %s → %s avec le code', async (status, code, kind) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(problem(status, code));
+    const error = await failure(client.proposePrice(link, { productId: randomUUID(), price: 10, currency: 'XOF', basedOnReferenceVersion: 0 }, 'jcmb-price-0003'));
+    expect(error.kind).toBe(kind);
+    expect(error.details.code).toBe(code);
+  });
+
+  it('retrait : DELETE /prices/proposals/{id} ; 409 PRICE_PROPOSAL_NOT_PENDING → REJECTED', async () => {
+    const link = credentials();
+    const proposalId = randomUUID();
+    fetchMock.mockResolvedValueOnce(tokenResponse())
+      .mockResolvedValueOnce(json(200, { proposalId, status: 'WITHDRAWN' }))
+      .mockResolvedValueOnce(problem(409, 'PRICE_PROPOSAL_NOT_PENDING'));
+    await client.withdrawPriceProposal(link, proposalId);
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/prices/proposals/${proposalId}`);
+    expect(init?.method).toBe('DELETE');
+    const error = await failure(client.withdrawPriceProposal(link, proposalId));
+    expect(error).toMatchObject({ kind: 'REJECTED', details: { code: 'PRICE_PROPOSAL_NOT_PENDING' } });
+  });
+
+  it('retrait : identifiant non canonique → refus sans appel', async () => {
+    const link = credentials();
+    await expect(client.withdrawPriceProposal(link, '../link/revoke')).rejects.toThrow();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   // --- companyName (J5, G15) ----------------------------------------------------------------------------
 
   it('companyName : lu dans l’échange du code, GET /link et la révocation', async () => {

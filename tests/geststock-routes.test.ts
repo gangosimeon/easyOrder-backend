@@ -81,10 +81,10 @@ describe('Routes de la liaison GestStock', () => {
     return value;
   }
 
-  /** Boutique approuvée (isActive), non bannie. */
+  /** Boutique active, autorisée à se lier à GestStock par l'administrateur (`geststockEnabled`, J13), non bannie. */
   async function shop(name = 'Boutique Awa'): Promise<TestShop> {
     const created = await createShop(name, phone());
-    await User.updateOne({ _id: created.id }, { isActive: true });
+    await User.updateOne({ _id: created.id }, { isActive: true, geststockEnabled: true });
     return created;
   }
 
@@ -178,9 +178,9 @@ describe('Routes de la liaison GestStock', () => {
     }
   });
 
-  it('boutique non approuvée : démarrer et terminer refusés (SHOP_NOT_ELIGIBLE) ; consulter et révoquer permis', async () => {
+  it('boutique non autorisée pour GestStock : démarrer et terminer refusés (SHOP_NOT_ELIGIBLE) ; consulter et révoquer permis', async () => {
     const s = await shop();
-    await User.updateOne({ _id: s.id }, { isActive: false });
+    await User.updateOne({ _id: s.id }, { geststockEnabled: false });
     const refused = await startLink(s.token);
     expect(refused.status).toBe(403);
     expect(refused.json.code).toBe('SHOP_NOT_ELIGIBLE');

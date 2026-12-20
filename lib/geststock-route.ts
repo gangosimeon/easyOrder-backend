@@ -15,7 +15,8 @@ import { GeststockRouteError } from '@/services/geststock-link.service';
  * 2. utilisateur authentifié (`getAuthUser` : jeton Bearer, utilisateur rechargé, boutique bannie refusée) → sinon
  *    401 `UNAUTHENTICATED` ;
  * 3. rôle `admin` refusé (v14-D13) → 403 `ADMIN_FORBIDDEN` ; la boutique est toujours l'utilisateur lui-même ;
- * 4. démarrer et terminer : boutique approuvée (`isActive`) → sinon 403 `SHOP_NOT_ELIGIBLE` ;
+ * 4. démarrer et terminer : boutique autorisée par l'administrateur (`geststockEnabled`, J13) → sinon 403
+ *    `SHOP_NOT_ELIGIBLE` ;
  * 5. limiteur par utilisateur, **fermé en cas de panne** : 429 `RATE_LIMITED` (Retry-After), 503
  *    `RATE_LIMIT_UNAVAILABLE`.
  * Erreurs : `{ success: false, message, code }`, codes stables pour l'écran JA1 ; réponses jamais mises en cache.

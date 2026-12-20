@@ -665,6 +665,36 @@ describe('CatalogConsumerService (lot 3, J7b)', () => {
       expect(mockGetSnapshot).toHaveBeenCalled();
     });
 
+    it('SNAPSHOT_REQUIRED avec nextAttemptAt dans le futur (Retry-After, échec précédent) → aucun appel GestStock', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      await SyncState.create({
+        linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED',
+        nextAttemptAt: new Date(Date.now() + 10 * 60_000),
+      });
+      const { service, mockGetSnapshot } = makeSnapshotService([]);
+      await service.consume(input(shopId));
+      expect(mockGetSnapshot).not.toHaveBeenCalled();
+      const state = await SyncState.findOne({ linkId }).lean();
+      expect(state?.status).toBe('SNAPSHOT_REQUIRED');
+      expect(state?.leaseOwner).toBeNull();
+    });
+
+    it('SNAPSHOT_REQUIRED avec nextAttemptAt passé → instantané relancé', async () => {
+      const shopId = await createShopId();
+      const { linkId, input } = makeTest();
+      await SyncState.create({
+        linkId, after: 0, acknowledgedSeq: 0, status: 'SNAPSHOT_REQUIRED',
+        nextAttemptAt: new Date(Date.now() - 1000),
+      });
+      const { service, mockGetSnapshot } = makeSnapshotService([
+        { asOfSeq: 3, currency: 'XOF', categories: [], products: [], productImages: [], nextPageToken: null },
+      ]);
+      await service.consume(input(shopId));
+      expect(mockGetSnapshot).toHaveBeenCalled();
+      expect((await SyncState.findOne({ linkId }).lean())?.status).toBe('IDLE');
+    });
+
     it('crée la catégorie depuis l\'instantané', async () => {
       const shopId = await createShopId();
       const { linkId, input } = makeTest();

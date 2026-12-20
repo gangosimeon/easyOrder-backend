@@ -42,6 +42,10 @@ ENV FRONTEND_URL=${FRONTEND_URL}
 
 RUN npm run build
 
+# Synchronisation du catalogue GestStock : un seul fichier autonome (dépendances incluses), lancé par un conteneur
+# dédié avec la même image (`command: ["node", "geststock-sync-worker.cjs"]`) ; inactif sans GESTSTOCK_SYNC_ENABLED=true.
+RUN npm run build:worker
+
 # ── Stage 3 : image de production (standalone) ───────────────────────────────
 FROM node:20-alpine AS runner
 
@@ -60,6 +64,7 @@ RUN addgroup --system --gid 1001 nodejs \
 COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone    ./
 COPY --from=builder --chown=nextjs:nodejs /app/.next/static        ./.next/static
 COPY --from=builder --chown=nextjs:nodejs /app/public              ./public
+COPY --from=builder --chown=nextjs:nodejs /app/dist/geststock-sync-worker.cjs ./geststock-sync-worker.cjs
 
 USER nextjs
 

@@ -68,6 +68,55 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # ── Synchronisation du catalogue GestStock (plan Q3 : processus dédié) ────
+  #  Même image que nextjs-og, autre commande. Ne fait rien tant que
+  #  GESTSTOCK_SYNC_ENABLED ne vaut pas "true".
+  geststock-sync:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_BASE_URL: ${NEXT_PUBLIC_BASE_URL:-http://localhost:4000}
+        FRONTEND_URL: ${FRONTEND_URL:-http://localhost:4200}
+    container_name: jecreemaboutique-geststock-sync
+    restart: unless-stopped
+    command: ["node", "geststock-sync-worker.cjs"]
+    # Le contrôle de santé de l'image vise le port 4000 du service web.
+    healthcheck:
+      disable: true
+    stop_grace_period: 60s   # le passage en cours se termine après SIGTERM
+    environment:
+      NODE_ENV:                         production
+      MONGODB_URI:                      ${MONGODB_URI:-mongodb://mongodb:27017/burkina-shop}
+      GESTSTOCK_SYNC_ENABLED:           ${GESTSTOCK_SYNC_ENABLED:-false}
+      GESTSTOCK_SYNC_INTERVAL_SECONDS:  ${GESTSTOCK_SYNC_INTERVAL_SECONDS:-60}
+      GESTSTOCK_SYNC_BUDGET_SECONDS:    ${GESTSTOCK_SYNC_BUDGET_SECONDS:-50}
+      # Mêmes valeurs que le service web (client GestStock et déchiffrement des secrets de liaison)
+      GESTSTOCK_INTEGRATION_ENABLED:    ${GESTSTOCK_INTEGRATION_ENABLED:-false}
+      GESTSTOCK_API_ORIGIN:             ${GESTSTOCK_API_ORIGIN:-}
+      GESTSTOCK_FRONTEND_ORIGIN:        ${GESTSTOCK_FRONTEND_ORIGIN:-}
+      GESTSTOCK_CLIENT_ID:              ${GESTSTOCK_CLIENT_ID:-}
+      GESTSTOCK_CLIENT_SECRET:          ${GESTSTOCK_CLIENT_SECRET:-}
+      GESTSTOCK_REDIRECT_URI:           ${GESTSTOCK_REDIRECT_URI:-}
+      GESTSTOCK_LINK_ENCRYPTION_KEY:    ${GESTSTOCK_LINK_ENCRYPTION_KEY:-}
+      GESTSTOCK_LINK_ENCRYPTION_KEY_ID: ${GESTSTOCK_LINK_ENCRYPTION_KEY_ID:-}
+      GESTSTOCK_LINK_ENCRYPTION_OLD_KEYS: ${GESTSTOCK_LINK_ENCRYPTION_OLD_KEYS:-}
+      GESTSTOCK_ISSUER:                 ${GESTSTOCK_ISSUER:-}
+      # Images des produits
+      CLOUDINARY_CLOUD_NAME:            ${CLOUDINARY_CLOUD_NAME:-}
+      CLOUDINARY_API_KEY:               ${CLOUDINARY_API_KEY:-}
+      CLOUDINARY_API_SECRET:            ${CLOUDINARY_API_SECRET:-}
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - app-network
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
   # ── MongoDB (dev uniquement — remplacer par Atlas en production) ───────────
   mongodb:
     image: mongo:7-jammy

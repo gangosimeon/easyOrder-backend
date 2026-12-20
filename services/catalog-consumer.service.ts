@@ -143,14 +143,14 @@ export class CatalogConsumerService {
         // Raison inconnue : réessai au prochain cycle.
       }
 
-      // --- 2b. Instantané requis (J8) → consumeSnapshot au lieu du flux -------------------
+      // --- 3. Backoff actif → trop tôt (flux comme instantané : Retry-After respecté) ----------
+      if (acquired.nextAttemptAt && acquired.nextAttemptAt > new Date()) return;
+
+      // --- 3b. Instantané requis (J8) → consumeSnapshot au lieu du flux -------------------
       if (acquired.status === 'SNAPSHOT_REQUIRED') {
         await this.consumeSnapshot(input, leaseOwner, state);
         return;
       }
-
-      // --- 3. Backoff actif → trop tôt ----------------------------------------------------
-      if (acquired.nextAttemptAt && acquired.nextAttemptAt > new Date()) return;
 
       // --- 4. Passer en SYNCING -----------------------------------------------------------
       await SyncState.updateOne({ linkId: input.linkId, leaseOwner }, {

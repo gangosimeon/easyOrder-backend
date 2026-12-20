@@ -185,6 +185,15 @@ export class GeststockLinkRepository {
     return this.revokeAt(shopId, linkId, reason, revokedAt, null);
   }
 
+  /**
+   * Liaisons `ACTIVE` de toutes les boutiques, pour le passage de synchronisation du catalogue (plan Q3). Les
+   * liaisons suspendues ou révoquées localement sont exclues : aucun appel inutile à GestStock.
+   */
+  async listActive(): Promise<GeststockLinkView[]> {
+    const links = await this.model.find({ status: 'ACTIVE' }).sort({ _id: 1 }).lean<StoredLink[]>();
+    return links.map(view);
+  }
+
   // --- Rotation du secret (G14, J12.2) -----------------------------------------------------------------------
 
   /**

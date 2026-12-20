@@ -316,7 +316,14 @@ export async function rotateSecret(shopId: string): Promise<{ link: ShopLinkView
 
 // --- Outils --------------------------------------------------------------------------------------------
 
-/** Identifiants de la liaison : secret déchiffré seulement si un nouveau jeton est nécessaire. */
+/**
+ * Identifiants de la liaison : secret déchiffré seulement si un nouveau jeton est nécessaire. Exporté pour le passage
+ * de synchronisation du catalogue (même lecture du secret que les routes).
+ */
+export function linkCredentials(shopId: string, linkId: string): LinkCredentials {
+  return credentials(shopId, linkId);
+}
+
 function credentials(shopId: string, linkId: string): LinkCredentials {
   return {
     linkId,

@@ -1,5 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import { beforeAll, describe, expect, it } from 'vitest';
 import mongoose from 'mongoose';
+
+import GeststockLink from '@/models/geststock-link.model';
 
 import { connectDB } from '@/lib/db';
 import Category from '@/models/category.model';
@@ -106,6 +109,23 @@ describe('Suggestions de prix GestStock (lot 3, J11.2)', () => {
     const req = jsonRequest(`/api/products/${prod._id}/accept-external-price`, {}, { token: s.token });
     const resp = await acceptExternalPrice(req, { params: Promise.resolve({ id: prod._id.toString() }) });
     expect(resp.status).toBe(400);
+  });
+
+  it.each(['ACTIVE', 'SUSPENDED'] as const)('POST /accept-external-price — liaison %s : 409, prix inchangé (seul un prix approuvé est vendable, D2)', async (status) => {
+    const s = await shop();
+    const shopOid = new mongoose.Types.ObjectId(s.id);
+    await GeststockLink.create({
+      shopId: shopOid, activeShopId: shopOid, linkId: randomUUID(), status,
+      companyCode: 'C', companyName: null, currency: 'XOF', scopes: ['catalog:read'], warehouses: [],
+      linkedAt: new Date(), lastStateSyncAt: null, revokedAt: null, suspensionReason: null,
+      revocationReason: null, pendingSecretCreatedAt: null, encryptedSecret: 'k:iv:tag:data',
+    });
+    const { prodDiff } = await setupProducts(s.id);
+
+    const req = jsonRequest(`/api/products/${prodDiff._id}/accept-external-price`, {}, { token: s.token });
+    const resp = await acceptExternalPrice(req, { params: Promise.resolve({ id: prodDiff._id.toString() }) });
+    expect(resp.status).toBe(409);
+    expect((await Product.findById(prodDiff._id).lean())?.price).toBe(3000);
   });
 
   it('POST /accept-external-price — 401 sans token', async () => {

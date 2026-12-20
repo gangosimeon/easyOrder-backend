@@ -1,6 +1,9 @@
 import { connectDB } from '@/lib/db';
 import { requireAuthUser } from '@/lib/auth';
 import * as res from '@/lib/api-response';
+import mongoose from 'mongoose';
+
+import GeststockLink from '@/models/geststock-link.model';
 import Product from '@/models/product.model';
 
 /**
@@ -21,6 +24,11 @@ export async function POST(req: Request, props: { params: Promise<{ id: string }
     if (!product) return res.notFound('Produit introuvable');
     if (product.externalPrice === undefined || product.externalPrice === null) {
       return res.badRequest('Ce produit n\'a pas de prix GestStock de référence');
+    }
+    // D2 (G22) : tant que la liaison n'est pas révoquée, seul le prix approuvé dans GestStock est vendable ; le prix de
+    // référence se propose (POST /api/integrations/geststock/products/[id]/price), il ne s'applique pas directement.
+    if (await GeststockLink.exists({ activeShopId: new mongoose.Types.ObjectId(authUser.userId) })) {
+      return res.conflict('Le prix de ce produit est validé dans GestStock : proposez ce prix au lieu de l\'appliquer.');
     }
 
     const updated = await Product.findOneAndUpdate(

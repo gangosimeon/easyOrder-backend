@@ -424,6 +424,50 @@ describe('Client HTTP GestStock', () => {
     expect(header(fetchMock.mock.calls[3][1], 'content-type')).toBe('application/json');
   });
 
+  // --- Rotation du secret (G14, v14-D6 : une seule étape, POST /link/secret) ------------------------------------
+
+  it('rotation : POST /link/secret avec le jeton de la liaison ; nouveau secret et fin de validité de l’ancien rendus', async () => {
+    const link = credentials();
+    const fresh = remember(randomBytes(32).toString('base64url'));
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(
+      json(200, { link_secret: fresh, rotatedAt: '2026-10-30T10:00:00Z', previousSecretValidUntil: '2026-10-31T10:00:00Z' })
+    );
+    const rotated = await client.rotateSecret(link);
+    const [url, init] = fetchMock.mock.calls[1];
+    expect(String(url)).toBe(`${BASE}/link/secret`);
+    expect(init?.method).toBe('POST');
+    expect(header(init, 'authorization')).toMatch(/^Bearer jwt-/);
+    expect(rotated.linkSecret).toBe(fresh);
+    expect(rotated.previousSecretValidUntil.toISOString()).toBe('2026-10-31T10:00:00.000Z');
+  });
+
+  it.each([
+    ['secret absent', { rotatedAt: '2026-10-30T10:00:00Z', previousSecretValidUntil: '2026-10-31T10:00:00Z' }],
+    ['secret trop court', { link_secret: 'court', rotatedAt: '2026-10-30T10:00:00Z', previousSecretValidUntil: '2026-10-31T10:00:00Z' }],
+    ['date illisible', { link_secret: 'x'.repeat(43), rotatedAt: '2026-10-30T10:00:00Z', previousSecretValidUntil: 'demain' }],
+  ])('rotation : réponse invalide (%s) → erreur de protocole', async (_name, body) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(json(200, body));
+    expect((await failure(client.rotateSecret(link))).kind).toBe('PROTOCOL');
+  });
+
+  it.each([
+    [403, 'LINK_SUSPENDED', 'REJECTED'],
+    [401, 'LINK_REVOKED', 'LINK_REVOKED'],
+  ])('rotation : %i %s → %s', async (status, code, kind) => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(problem(status, code));
+    expect((await failure(client.rotateSecret(link))).kind).toBe(kind);
+  });
+
+  it('rotation : 429 → RATE_LIMITED avec Retry-After', async () => {
+    const link = credentials();
+    fetchMock.mockResolvedValueOnce(tokenResponse()).mockResolvedValueOnce(problem(429, 'RATE_LIMITED', { 'retry-after': '120' }));
+    const error = await failure(client.rotateSecret(link));
+    expect(error.kind).toBe('RATE_LIMITED');
+    expect(error.details.retryAfterSeconds).toBe(120);
+  });
+
   // --- companyName (J5, G15) ----------------------------------------------------------------------------
 
   it('companyName : lu dans l’échange du code, GET /link et la révocation', async () => {

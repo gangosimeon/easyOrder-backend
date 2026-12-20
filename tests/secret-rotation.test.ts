@@ -1,22 +1,23 @@
 import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import mongoose from 'mongoose';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { connectDB } from '@/lib/db';
-import { encryptLinkSecret } from '@/lib/integration-crypto';
+import { GeststockError } from '@/lib/geststock-client';
+import { decryptLinkSecret, encryptLinkSecret } from '@/lib/integration-crypto';
 import GeststockLink from '@/models/geststock-link.model';
 import User from '@/models/user.model';
 import { GeststockLinkRepository } from '@/repositories/geststock-link.repository';
 import { geststockClient } from '@/services/geststock-link.service';
-import { POST as initiateRotation, DELETE as cancelRotation } from '@/app/api/integrations/geststock/rotate-secret/route';
-import { POST as commitRotation } from '@/app/api/integrations/geststock/rotate-secret/commit/route';
+import { POST as rotateRoute } from '@/app/api/integrations/geststock/rotate-secret/route';
 import { createShop, jsonRequest } from './helpers';
 
 /**
- * Routes de rotation du secret GestStock (lot 3, J12.2, G14) :
- * POST   /api/integrations/geststock/rotate-secret        — initier
- * POST   /api/integrations/geststock/rotate-secret/commit — valider
- * DELETE /api/integrations/geststock/rotate-secret        — annuler
+ * Rotation du secret GestStock (lot 3, J12.2, G14), alignée sur `POST /link/secret` de GestStock (une seule étape ;
+ * ancien secret accepté jusqu'au premier usage du nouveau, 24 h au plus) :
+ * POST /api/integrations/geststock/rotate-secret
  */
 
 const VARIABLES = [
@@ -38,7 +39,6 @@ function phone(): string {
 
 describe('Rotation du secret GestStock (lot 3, J12.2)', () => {
   const saved: Record<string, string | undefined> = {};
-  const links = new GeststockLinkRepository();
 
   beforeEach(async () => {
     await connectDB();
@@ -92,89 +92,102 @@ describe('Rotation du secret GestStock (lot 3, J12.2)', () => {
     return { shopId: s.id, token: s.token, linkId };
   }
 
-  it('POST /rotate-secret — initie la rotation, pendingSecretCreatedAt posé', async () => {
+  const NEW_SECRET = 'n'.repeat(43);
+  const VALID_UNTIL = new Date('2026-10-31T10:00:00Z');
+
+  async function stored(shopId: string, linkId: string) {
+    return GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId })
+      .select('+encryptedSecret +pendingEncryptedSecret')
+      .lean();
+  }
+
+  function rotate(token?: string): Promise<Response> {
+    return rotateRoute(jsonRequest('/api/integrations/geststock/rotate-secret', {}, { token }));
+  }
+
+  it('POST /rotate-secret : un seul appel à GestStock avec l’ancien secret, nouveau secret enregistré aussitôt, premier jeton avec le nouveau', async () => {
     const { shopId, token, linkId } = await linkedShop();
-    vi.spyOn(geststockClient, 'initiateSecretRotation').mockResolvedValueOnce({ newSecret: 'new-secret-plain' });
+    const seenSecrets: string[] = [];
+    const rotateSpy = vi.spyOn(geststockClient, 'rotateSecret').mockImplementationOnce(async (creds) => {
+      seenSecrets.push(await creds.secret());
+      return { linkSecret: NEW_SECRET, previousSecretValidUntil: VALID_UNTIL };
+    });
+    const invalidate = vi.spyOn(geststockClient, 'invalidateLinkToken');
+    const tokenSpy = vi.spyOn(geststockClient, 'getLinkAccessToken').mockImplementationOnce(async (creds) => {
+      seenSecrets.push(await creds.secret());
+      return 'jwt';
+    });
 
-    const req = jsonRequest('/api/integrations/geststock/rotate-secret', {}, { token });
-    const resp = await initiateRotation(req);
+    const resp = await rotate(token);
     expect(resp.status).toBe(200);
+    const text = await resp.text();
+    expect(text).not.toContain(NEW_SECRET);
+    expect(JSON.parse(text).data.previousSecretValidUntil).toBe(VALID_UNTIL.toISOString());
 
-    const link = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId }).lean();
-    expect(link?.pendingSecretCreatedAt).toBeInstanceOf(Date);
-    // le pending secret chiffré est en DB (select:false, non sérialisé dans la vue)
-    const raw = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId }).select('+pendingEncryptedSecret').lean();
-    expect(raw?.pendingEncryptedSecret).toBeTruthy();
-  });
+    expect(rotateSpy).toHaveBeenCalledTimes(1);
+    expect(invalidate).toHaveBeenCalledWith(linkId);
+    expect(tokenSpy).toHaveBeenCalledTimes(1);
+    // Rotation demandée avec l'ancien secret ; premier jeton demandé avec le nouveau (promotion chez GestStock).
+    expect(seenSecrets).toEqual(['initial-secret', NEW_SECRET]);
 
-  it('POST /rotate-secret/commit — valide la rotation, secrets swappés, pending effacé', async () => {
-    const { shopId, token, linkId } = await linkedShop();
-    vi.spyOn(geststockClient, 'initiateSecretRotation').mockResolvedValueOnce({ newSecret: 'new-secret-plain' });
-    vi.spyOn(geststockClient, 'commitSecretRotation').mockResolvedValueOnce(undefined);
-
-    // Initier d'abord
-    await initiateRotation(jsonRequest('/api/integrations/geststock/rotate-secret', {}, { token }));
-
-    // Capturer le pending avant commit
-    const before = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId })
-      .select('+pendingEncryptedSecret +encryptedSecret').lean();
-    expect(before?.pendingEncryptedSecret).toBeTruthy();
-
-    // Valider
-    const resp = await commitRotation(jsonRequest('/api/integrations/geststock/rotate-secret/commit', {}, { token }));
-    expect(resp.status).toBe(200);
-
-    // Après commit : pending effacé, encryptedSecret ≠ initial
-    const after = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId })
-      .select('+pendingEncryptedSecret +encryptedSecret').lean();
-    expect(after?.pendingSecretCreatedAt).toBeNull();
+    const after = await stored(shopId, linkId);
+    expect(decryptLinkSecret(after!.encryptedSecret as string, { linkId, shopId })).toBe(NEW_SECRET);
     expect(after?.pendingEncryptedSecret).toBeFalsy();
-    // Le nouveau encryptedSecret est celui qui était en pending
-    expect(after?.encryptedSecret).toBe(before?.pendingEncryptedSecret);
-  });
-
-  it('POST /rotate-secret/commit — 409 si aucune rotation en cours', async () => {
-    const { token } = await linkedShop();
-    const resp = await commitRotation(jsonRequest('/api/integrations/geststock/rotate-secret/commit', {}, { token }));
-    expect(resp.status).toBe(409);
-    const body = await resp.json();
-    expect(body.code).toBe('NO_PENDING_ROTATION');
-  });
-
-  it('DELETE /rotate-secret — annule la rotation, pending effacé', async () => {
-    const { shopId, token, linkId } = await linkedShop();
-    vi.spyOn(geststockClient, 'initiateSecretRotation').mockResolvedValueOnce({ newSecret: 'new-secret-plain' });
-    vi.spyOn(geststockClient, 'cancelSecretRotation').mockResolvedValueOnce(undefined);
-
-    // Initier
-    await initiateRotation(jsonRequest('/api/integrations/geststock/rotate-secret', {}, { token }));
-
-    // Vérifier qu'il y a un pending
-    const mid = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId }).lean();
-    expect(mid?.pendingSecretCreatedAt).toBeInstanceOf(Date);
-
-    // Annuler
-    const req = jsonRequest('/api/integrations/geststock/rotate-secret', undefined, { token, method: 'DELETE' });
-    const resp = await cancelRotation(req);
-    expect(resp.status).toBe(200);
-
-    // Pending effacé
-    const after = await GeststockLink.findOne({ shopId: new mongoose.Types.ObjectId(shopId), linkId }).lean();
     expect(after?.pendingSecretCreatedAt).toBeNull();
   });
 
-  it('DELETE /rotate-secret — 404 sans liaison active', async () => {
-    // Boutique sans liaison
-    const s = await createShop('Boutique Sans Liaison', phone());
-    await User.updateOne({ _id: s.id }, { isActive: true });
-    const req = jsonRequest('/api/integrations/geststock/rotate-secret', undefined, { token: s.token, method: 'DELETE' });
-    const resp = await cancelRotation(req);
-    expect(resp.status).toBe(404);
+  it('POST /rotate-secret : premier jeton refusé → rotation tout de même réussie (nouveau secret conservé)', async () => {
+    const { shopId, token, linkId } = await linkedShop();
+    vi.spyOn(geststockClient, 'rotateSecret').mockResolvedValueOnce({ linkSecret: NEW_SECRET, previousSecretValidUntil: VALID_UNTIL });
+    vi.spyOn(geststockClient, 'getLinkAccessToken').mockRejectedValueOnce(new GeststockError('UNAVAILABLE'));
+
+    expect((await rotate(token)).status).toBe(200);
+    const after = await stored(shopId, linkId);
+    expect(decryptLinkSecret(after!.encryptedSecret as string, { linkId, shopId })).toBe(NEW_SECRET);
   });
 
-  it('POST /rotate-secret — 401 sans token', async () => {
-    const req = jsonRequest('/api/integrations/geststock/rotate-secret', {});
-    const resp = await initiateRotation(req);
-    expect(resp.status).toBe(401);
+  it.each([
+    ['RATE_LIMITED', 429],
+    ['LINK_REVOKED', 409],
+    ['UNAVAILABLE', 503],
+  ] as const)('POST /rotate-secret : GestStock %s → %i, ancien secret inchangé', async (kind, status) => {
+    const { shopId, token, linkId } = await linkedShop();
+    const before = await stored(shopId, linkId);
+    vi.spyOn(geststockClient, 'rotateSecret').mockRejectedValueOnce(new GeststockError(kind, kind === 'RATE_LIMITED' ? { retryAfterSeconds: 60 } : {}));
+
+    expect((await rotate(token)).status).toBe(status);
+    expect((await stored(shopId, linkId))?.encryptedSecret).toBe(before?.encryptedSecret);
+  });
+
+  it('POST /rotate-secret : enregistrement impossible → 503 ROTATION_NOT_SAVED, ancien secret conservé, aucun premier jeton', async () => {
+    const { shopId, token, linkId } = await linkedShop();
+    const before = await stored(shopId, linkId);
+    vi.spyOn(geststockClient, 'rotateSecret').mockResolvedValueOnce({ linkSecret: NEW_SECRET, previousSecretValidUntil: VALID_UNTIL });
+    vi.spyOn(GeststockLinkRepository.prototype, 'replaceSecret').mockRejectedValueOnce(new Error('Mongo indisponible'));
+    const tokenSpy = vi.spyOn(geststockClient, 'getLinkAccessToken');
+
+    const resp = await rotate(token);
+    expect(resp.status).toBe(503);
+    expect((await resp.json()).code).toBe('ROTATION_NOT_SAVED');
+    expect(tokenSpy).not.toHaveBeenCalled();
+    expect((await stored(shopId, linkId))?.encryptedSecret).toBe(before?.encryptedSecret);
+  });
+
+  it('POST /rotate-secret : 404 sans liaison active, aucun appel à GestStock', async () => {
+    const s = await createShop('Boutique Sans Liaison', phone());
+    await User.updateOne({ _id: s.id }, { isActive: true, geststockEnabled: true });
+    const spy = vi.spyOn(geststockClient, 'rotateSecret');
+    expect((await rotate(s.token)).status).toBe(404);
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  it('POST /rotate-secret : 401 sans jeton', async () => {
+    expect((await rotate()).status).toBe(401);
+  });
+
+  it('les routes de validation et d’annulation (protocole en deux étapes inexistant chez GestStock) sont retirées', async () => {
+    const route = await import('@/app/api/integrations/geststock/rotate-secret/route');
+    expect('DELETE' in route).toBe(false);
+    expect(existsSync(join(process.cwd(), 'app/api/integrations/geststock/rotate-secret/commit'))).toBe(false);
   });
 });

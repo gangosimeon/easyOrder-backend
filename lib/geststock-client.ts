@@ -113,6 +113,16 @@ export class GeststockError extends Error {
   }
 }
 
+/** Bornes du secret de liaison (`IntegrationLinkSecretResponse.link_secret` du contrat GestStock). */
+const LINK_SECRET_MIN_LENGTH = 32;
+const LINK_SECRET_MAX_LENGTH = 256;
+
+/** Résultat de `POST /link/secret` : nouveau secret (jamais journalisé) et fin de validité de l'ancien. */
+export interface RotatedLinkSecret {
+  linkSecret: string;
+  previousSecretValidUntil: Date;
+}
+
 /** Dépôt vendable de la liaison, tel que renvoyé par GestStock. */
 export interface RemoteLinkWarehouse {
   warehouseId: string;
@@ -537,45 +547,27 @@ export class GeststockClient {
   // --- Rotation du secret (G14, J12.2) -------------------------------------------------------------------------
 
   /**
-   * Initiation de la rotation du secret (`POST /link/secret/rotate`, G14) : GestStock génère un nouveau secret
-   * et le renvoie en clair — à chiffrer immédiatement par l'appelant.
+   * Rotation du secret de liaison (`POST /link/secret`, G14, v14-D6), en **une seule étape** : GestStock émet un
+   * nouveau secret, renvoyé une seule fois, et n'en garde que l'empreinte. L'ancien secret reste accepté jusqu'au
+   * premier usage du nouveau, **24 h au plus** : passé ce délai, GestStock promeut le nouveau même s'il n'a jamais
+   * servi. L'appelant doit donc enregistrer le nouveau secret aussitôt ; s'il le perd, il rappelle la route avec
+   * l'ancien secret, encore valide, et le nouvel appel remplace le secret en attente.
    */
-  async initiateSecretRotation(credentials: LinkCredentials): Promise<{ newSecret: string }> {
-    const result = await this.withLinkToken(
-      credentials,
-      (token) => ({ method: 'POST', headers: bearer(token) }),
-      '/link/secret/rotate',
-    );
+  async rotateSecret(credentials: LinkCredentials): Promise<RotatedLinkSecret> {
+    const result = await this.withLinkToken(credentials, (token) => ({ method: 'POST', headers: bearer(token) }), '/link/secret');
     if (result.status !== 200) throw linkFailure(result, credentials.linkId, this);
-    const body = result.body as { newSecret?: unknown } | undefined;
-    if (typeof body?.newSecret !== 'string' || !body.newSecret) throw protocol('POST /link/secret/rotate');
-    return { newSecret: body.newSecret };
-  }
-
-  /**
-   * Validation de la rotation (`POST /link/secret/rotate/commit`, G14) : GestStock invalide l'ancien secret
-   * et active le nouveau. Appeler avec les identifiants courants (ancien secret) ; invalider le jeton ensuite.
-   */
-  async commitSecretRotation(credentials: LinkCredentials): Promise<void> {
-    const result = await this.withLinkToken(
-      credentials,
-      (token) => ({ method: 'POST', headers: bearer(token) }),
-      '/link/secret/rotate/commit',
-    );
-    if (result.status !== 200 && result.status !== 204) throw linkFailure(result, credentials.linkId, this);
-  }
-
-  /**
-   * Annulation de la rotation en attente (`DELETE /link/secret/rotate`, G14) : GestStock supprime le secret
-   * en attente ; aucune modification du secret actif.
-   */
-  async cancelSecretRotation(credentials: LinkCredentials): Promise<void> {
-    const result = await this.withLinkToken(
-      credentials,
-      (token) => ({ method: 'DELETE', headers: bearer(token) }),
-      '/link/secret/rotate',
-    );
-    if (result.status !== 200 && result.status !== 204) throw linkFailure(result, credentials.linkId, this);
+    const body = result.body as { link_secret?: unknown; previousSecretValidUntil?: unknown } | undefined;
+    const validUntil = typeof body?.previousSecretValidUntil === 'string' ? new Date(body.previousSecretValidUntil) : null;
+    if (
+      typeof body?.link_secret !== 'string' ||
+      body.link_secret.length < LINK_SECRET_MIN_LENGTH ||
+      body.link_secret.length > LINK_SECRET_MAX_LENGTH ||
+      !validUntil ||
+      Number.isNaN(validUntil.getTime())
+    ) {
+      throw protocol('POST /link/secret');
+    }
+    return { linkSecret: body.link_secret, previousSecretValidUntil: validUntil };
   }
 
   /** Appel avec le jeton de la liaison ; un 401 INVALID_TOKEN l'invalide et l'appel est refait une seule fois. */

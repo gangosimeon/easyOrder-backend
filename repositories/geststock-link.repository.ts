@@ -188,50 +188,18 @@ export class GeststockLinkRepository {
   // --- Rotation du secret (G14, J12.2) -----------------------------------------------------------------------
 
   /**
-   * Enregistre le nouveau secret en attente de rotation, chiffré avant tout stockage (J1). La clé AAD est
-   * la même que pour `encryptedSecret` (liaison + boutique). `null` si liaison introuvable ou révoquée.
-   */
-  async storePendingSecret(shopId: string, linkId: string, plainSecret: string): Promise<GeststockLinkView | null> {
-    if (!mongoose.isValidObjectId(shopId)) return null;
-    const shopOid = objectId(shopId);
-    const encryptedPending = encryptLinkSecret(plainSecret, { linkId, shopId });
-    const updated = await this.model
-      .findOneAndUpdate(
-        { shopId: shopOid, linkId, status: NOT_REVOKED },
-        { $set: { pendingEncryptedSecret: encryptedPending, pendingSecretCreatedAt: new Date() } },
-        { new: true },
-      )
-      .lean<StoredLink>();
-    return updated ? view(updated) : null;
-  }
-
-  /**
-   * Valide la rotation : remplace `encryptedSecret` par `pendingEncryptedSecret` de façon atomique
-   * (pipeline d'agrégation MongoDB 4.2+), puis efface les champs pending. `null` si aucune rotation
-   * en cours (pendingEncryptedSecret null) ou si la liaison est introuvable/révoquée.
-   */
-  async commitPendingSecret(shopId: string, linkId: string): Promise<GeststockLinkView | null> {
-    if (!mongoose.isValidObjectId(shopId)) return null;
-    const updated = await this.model
-      .findOneAndUpdate(
-        { shopId: objectId(shopId), linkId, status: NOT_REVOKED, pendingEncryptedSecret: { $ne: null } },
-        [{ $set: { encryptedSecret: '$pendingEncryptedSecret', pendingEncryptedSecret: null, pendingSecretCreatedAt: null } }],
-        { new: true },
-      )
-      .lean<StoredLink>();
-    return updated ? view(updated) : null;
-  }
-
-  /**
-   * Annule la rotation : efface `pendingEncryptedSecret` et `pendingSecretCreatedAt`. `null` si liaison
+   * Remplace le secret de la liaison par celui que GestStock vient d'émettre (`POST /link/secret`, G14), en une
+   * seule écriture atomique, chiffré avant tout stockage (J1, même AAD : liaison + boutique). Les champs
+   * `pending*`, hérités d'une première conception en deux étapes, sont remis à zéro. `null` si la liaison est
    * introuvable ou révoquée.
    */
-  async clearPendingSecret(shopId: string, linkId: string): Promise<GeststockLinkView | null> {
+  async replaceSecret(shopId: string, linkId: string, plainSecret: string): Promise<GeststockLinkView | null> {
     if (!mongoose.isValidObjectId(shopId)) return null;
+    const encryptedSecret = encryptLinkSecret(plainSecret, { linkId, shopId });
     const updated = await this.model
       .findOneAndUpdate(
         { shopId: objectId(shopId), linkId, status: NOT_REVOKED },
-        { $set: { pendingEncryptedSecret: null, pendingSecretCreatedAt: null } },
+        { $set: { encryptedSecret, pendingEncryptedSecret: null, pendingSecretCreatedAt: null } },
         { new: true },
       )
       .lean<StoredLink>();

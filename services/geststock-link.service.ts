@@ -268,61 +268,50 @@ export async function revokeGeststockLink(shopId: string, reason?: string): Prom
 // --- Rotation du secret (G14, J12.2) -------------------------------------------------------------------
 
 /**
- * Initiation de la rotation du secret GestStock (G14) : GestStock génère un nouveau secret, que nous
- * chiffrons et enregistrons comme secret en attente. La liaison reste active pendant la transition.
+ * Rotation du secret de liaison (G14, v14-D6), en une seule étape comme chez GestStock :
+ * 1. `POST /link/secret` avec l'ancien secret : GestStock émet le nouveau ;
+ * 2. le nouveau secret remplace l'ancien **aussitôt**, en une écriture atomique (chiffré, J1). GestStock accepte
+ *    l'ancien jusqu'au premier usage du nouveau, 24 h au plus, puis promeut le nouveau d'office : un secret perdu
+ *    couperait la liaison à l'échéance ;
+ * 3. jeton en cache invalidé, puis un premier jeton demandé avec le nouveau secret : GestStock le promeut dès ce
+ *    premier usage et l'ancien cesse d'être accepté. Un échec à cette étape n'annule rien (le nouveau secret est
+ *    enregistré ; il sera utilisé au prochain appel).
+ *
+ * Si l'écriture échoue, l'ancien secret reste enregistré et valable : relancer la rotation (le nouvel appel
+ * remplace le secret en attente chez GestStock).
  */
-export async function initiateSecretRotation(shopId: string): Promise<{ link: ShopLinkView | null }> {
+export async function rotateSecret(shopId: string): Promise<{ link: ShopLinkView | null; previousSecretValidUntil: string }> {
   const link = await linkRepository.findCurrentByShop(shopId);
   if (!link) throw new GeststockRouteError(404, 'LINK_NOT_FOUND', 'Aucune liaison GestStock active.');
-  let newSecret: string;
+  const current = credentials(shopId, link.linkId);
+  let rotated: Awaited<ReturnType<GeststockClient['rotateSecret']>>;
   try {
-    ({ newSecret } = await geststockClient.initiateSecretRotation(credentials(shopId, link.linkId)));
+    rotated = await geststockClient.rotateSecret(current);
   } catch (error) {
-    throw fromGeststock(error, 'initiation de la rotation du secret');
+    throw fromGeststock(error, 'rotation du secret');
   }
-  const updated = await linkRepository.storePendingSecret(shopId, link.linkId, newSecret);
-  Logger.info(`Rotation du secret de la liaison GestStock ${link.linkId} initiée.`, { shopId });
-  return { link: shopView(updated) };
-}
-
-/**
- * Validation de la rotation du secret (G14) : GestStock invalide l'ancien secret. Localement, le secret
- * en attente remplace l'actif et le jeton en cache est invalidé (prochain appel utilise le nouveau secret).
- */
-export async function commitSecretRotation(shopId: string): Promise<{ link: ShopLinkView | null }> {
-  const link = await linkRepository.findCurrentByShop(shopId);
-  if (!link) throw new GeststockRouteError(404, 'LINK_NOT_FOUND', 'Aucune liaison GestStock active.');
-  if (!link.pendingSecretCreatedAt) {
-    throw new GeststockRouteError(409, 'NO_PENDING_ROTATION', 'Aucune rotation de secret en cours.');
-  }
+  let updated: GeststockLinkView | null;
   try {
-    await geststockClient.commitSecretRotation(credentials(shopId, link.linkId));
-  } catch (error) {
-    throw fromGeststock(error, 'validation de la rotation du secret');
+    updated = await linkRepository.replaceSecret(shopId, link.linkId, rotated.linkSecret);
+  } catch {
+    Logger.error(
+      `Rotation du secret de la liaison GestStock ${link.linkId} : nouveau secret non enregistré ; l'ancien reste valable jusqu'au ${rotated.previousSecretValidUntil.toISOString()}, relancer la rotation avant.`,
+      { shopId }
+    );
+    throw new GeststockRouteError(503, 'ROTATION_NOT_SAVED', 'Le nouveau secret n’a pas pu être enregistré : réessayez la rotation.');
   }
-  const updated = await linkRepository.commitPendingSecret(shopId, link.linkId);
+  if (!updated) {
+    // Révoquée pendant la rotation : rien à conserver.
+    throw new GeststockRouteError(404, 'LINK_NOT_FOUND', 'Aucune liaison GestStock active.');
+  }
   geststockClient.invalidateLinkToken(link.linkId);
-  Logger.info(`Secret de la liaison GestStock ${link.linkId} validé (rotation).`, { shopId });
-  return { link: shopView(updated) };
-}
-
-/**
- * Annulation de la rotation du secret (G14) : si une rotation était en cours, GestStock supprime le secret
- * en attente. Localement, les champs pending sont effacés dans tous les cas.
- */
-export async function cancelSecretRotation(shopId: string): Promise<{ link: ShopLinkView | null }> {
-  const link = await linkRepository.findCurrentByShop(shopId);
-  if (!link) throw new GeststockRouteError(404, 'LINK_NOT_FOUND', 'Aucune liaison GestStock active.');
-  if (link.pendingSecretCreatedAt) {
-    try {
-      await geststockClient.cancelSecretRotation(credentials(shopId, link.linkId));
-    } catch (error) {
-      throw fromGeststock(error, 'annulation de la rotation du secret');
-    }
+  try {
+    await geststockClient.getLinkAccessToken(credentials(shopId, link.linkId));
+  } catch {
+    Logger.warn(`Rotation du secret de la liaison GestStock ${link.linkId} : premier jeton avec le nouveau secret non obtenu ; nouvel essai au prochain appel.`, { shopId });
   }
-  const updated = await linkRepository.clearPendingSecret(shopId, link.linkId);
-  Logger.info(`Rotation du secret de la liaison GestStock ${link.linkId} annulée.`, { shopId });
-  return { link: shopView(updated) };
+  Logger.info(`Secret de la liaison GestStock ${link.linkId} renouvelé (rotation).`, { shopId });
+  return { link: shopView(updated), previousSecretValidUntil: rotated.previousSecretValidUntil.toISOString() };
 }
 
 // --- Outils --------------------------------------------------------------------------------------------

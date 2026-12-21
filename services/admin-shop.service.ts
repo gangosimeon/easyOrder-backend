@@ -71,6 +71,37 @@ function toDTO(shop: Record<string, unknown>, baseUrl: string): AdminShopDTO {
   };
 }
 
+// ── Étapes partagées ─────────────────────────────────────────────────────────
+
+/** Champs utiles à la liste : on écarte mot de passe, jetons de session, etc. */
+const SHOP_LIST_FIELDS = {
+  name: 1, slug: 1, phone: 1, fullPhone: 1, description: 1, logo: 1, address: 1,
+  coverColor: 1, createdAt: 1, isActive: 1, banned: 1, geststockEnabled: 1,
+} as const;
+
+/**
+ * Compte les produits d'une boutique sans charger les fiches produits :
+ * la sous-requête passe par l'index { shopId: 1 } et ne renvoie qu'un nombre.
+ */
+const PRODUCT_COUNT_STAGES = [
+  {
+    $lookup: {
+      from:         'products',
+      localField:   '_id',
+      foreignField: 'shopId',
+      pipeline:     [{ $count: 'n' }],
+      as:           '_pc',
+    },
+  },
+  { $addFields: { productCount: { $ifNull: [{ $first: '$_pc.n' }, 0] } } },
+  {
+    $addFields: {
+      status: { $cond: [{ $gt: ['$productCount', 0] }, 'active', 'inactive'] },
+    },
+  },
+  { $project: { _pc: 0 } },
+];
+
 // ── listAdminShops ───────────────────────────────────────────────────────────
 
 export async function listAdminShops(
@@ -82,37 +113,40 @@ export async function listAdminShops(
   const match            = buildBaseMatchStage(filter);
   const { field, dir }   = resolveSort(sort);
   const skip             = (pagination.page - 1) * pagination.limit;
+  const filterByStatus   = !!filter.status && filter.status !== 'all';
+
+  // Le nombre de produits n'est nécessaire avant la pagination que pour trier ou
+  // filtrer dessus. Sinon on pagine d'abord et on ne compte que pour la page affichée.
+  const countFirst = field === 'productCount' || filterByStatus;
 
   const pipeline = ([
     { $match: match },
-    {
-      $lookup: {
-        from:         'products',
-        localField:   '_id',
-        foreignField: 'shopId',
-        as:           '_products',
-      },
-    },
-    {
-      $addFields: {
-        productCount: { $size: '$_products' },
-        status: {
-          $cond: [{ $gt: [{ $size: '$_products' }, 0] }, 'active', 'inactive'],
-        },
-      },
-    },
-    { $project: { _products: 0, password: 0 } },
-    ...(filter.status && filter.status !== 'all'
-      ? [{ $match: { status: filter.status } }]
-      : []
-    ),
-    { $sort: { [field]: dir } },
-    {
-      $facet: {
-        data:  [{ $skip: skip }, { $limit: pagination.limit }],
-        total: [{ $count: 'count' }],
-      },
-    },
+    { $project: SHOP_LIST_FIELDS },
+    ...(countFirst
+      ? [
+          ...PRODUCT_COUNT_STAGES,
+          ...(filterByStatus ? [{ $match: { status: filter.status } }] : []),
+          { $sort: { [field]: dir, _id: 1 } },
+          {
+            $facet: {
+              data:  [{ $skip: skip }, { $limit: pagination.limit }],
+              total: [{ $count: 'count' }],
+            },
+          },
+        ]
+      : [
+          {
+            $facet: {
+              data: [
+                { $sort: { [field]: dir, _id: 1 } },
+                { $skip: skip },
+                { $limit: pagination.limit },
+                ...PRODUCT_COUNT_STAGES,
+              ],
+              total: [{ $count: 'count' }],
+            },
+          },
+        ]),
   ] as unknown as PipelineStage[]);
 
   type FacetResult = { data: Record<string, unknown>[]; total: Array<{ count: number }> };
@@ -235,30 +269,15 @@ export async function getAggregateShopStats() {
   const now          = new Date();
   const sixMonthsAgo = new Date(now.getFullYear(), now.getMonth() - 5, 1);
 
-  const [summary, monthlyGrowth, topShops] = await Promise.all([
-    User.aggregate([
-      { $match: { role: 'user' } },
-      {
-        $lookup: {
-          from: 'products', localField: '_id', foreignField: 'shopId', as: '_p',
-        },
-      },
-      {
-        $addFields: {
-          productCount: { $size: '$_p' },
-          status: { $cond: [{ $gt: [{ $size: '$_p' }, 0] }, 'active', 'inactive'] },
-        },
-      },
-      {
-        $group: {
-          _id:           null,
-          totalShops:    { $sum: 1 },
-          activeShops:   { $sum: { $cond: [{ $eq: ['$status', 'active'],    }, 1, 0] } },
-          inactiveShops: { $sum: { $cond: [{ $eq: ['$status', 'inactive'],  }, 1, 0] } },
-          totalProducts: { $sum: '$productCount' },
-        },
-      },
-    ]),
+  // Un seul passage sur l'index { shopId: 1 } des produits (aucune fiche chargée),
+  // au lieu d'un $lookup qui chargeait tous les produits de chaque boutique, deux fois.
+  const [shopIds, productsPerShop, monthlyGrowth] = await Promise.all([
+    User.find({ role: 'user' }).select('_id').lean(),
+
+    Product.aggregate([
+      { $sort: { shopId: 1 } },
+      { $group: { _id: '$shopId', productCount: { $sum: 1 } } },
+    ]) as unknown as Promise<Array<{ _id: mongoose.Types.ObjectId | string; productCount: number }>>,
 
     User.aggregate([
       { $match: { role: 'user', createdAt: { $gte: sixMonthsAgo } } },
@@ -270,39 +289,40 @@ export async function getAggregateShopStats() {
       },
       { $sort: { _id: 1 } },
     ]),
-
-    User.aggregate([
-      { $match: { role: 'user' } },
-      {
-        $lookup: {
-          from: 'products', localField: '_id', foreignField: 'shopId', as: '_p',
-        },
-      },
-      { $addFields: { productCount: { $size: '$_p' } } },
-      { $project: { password: 0, _p: 0 } },
-      { $sort: { productCount: -1 } },
-      { $limit: 5 },
-    ]),
   ]);
 
-  type SummaryRow = { totalShops: number; activeShops: number; inactiveShops: number; totalProducts: number };
-  const s = (summary[0] as SummaryRow | undefined) ?? {
-    totalShops: 0, activeShops: 0, inactiveShops: 0, totalProducts: 0,
-  };
+  // Seuls les produits des boutiques (role « user ») comptent, comme auparavant.
+  const shopIdSet = new Set(shopIds.map(u => String(u._id)));
+  const counts = productsPerShop
+    .filter(p => p._id != null && shopIdSet.has(String(p._id)) && p.productCount > 0)
+    .sort((a, b) => b.productCount - a.productCount);
+
+  const totalShops    = shopIdSet.size;
+  const activeShops   = counts.length;
+  const totalProducts = counts.reduce((sum, c) => sum + c.productCount, 0);
+
+  const top = counts.slice(0, 5);
+  const topDocs = top.length
+    ? await User.find({ _id: { $in: top.map(t => t._id) } }).select('name slug').lean()
+    : [];
+  const topById = new Map(topDocs.map(d => [String(d._id), d]));
 
   return {
-    totalShops:    s.totalShops,
-    activeShops:   s.activeShops,
-    inactiveShops: s.inactiveShops,
-    totalProducts: s.totalProducts,
+    totalShops,
+    activeShops,
+    inactiveShops: totalShops - activeShops,
+    totalProducts,
     monthlyGrowth: (monthlyGrowth as Array<{ _id: string; count: number }>).map(m => ({
       month: m._id, count: m.count,
     })),
-    topShops: (topShops as Array<Record<string, unknown>>).map(t => ({
-      id:           String(t._id),
-      name:         String(t.name),
-      slug:         String(t.slug),
-      productCount: Number(t.productCount),
-    })),
+    topShops: top.map(t => {
+      const doc = topById.get(String(t._id)) as { name?: unknown; slug?: unknown } | undefined;
+      return {
+        id:           String(t._id),
+        name:         String(doc?.name ?? ''),
+        slug:         String(doc?.slug ?? ''),
+        productCount: t.productCount,
+      };
+    }),
   };
 }

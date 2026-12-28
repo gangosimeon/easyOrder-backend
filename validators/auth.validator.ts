@@ -3,6 +3,10 @@ import { isSafeExternalImageUrl } from '@/lib/safe-url';
 
 const logoField = z.string().refine(isSafeExternalImageUrl, "URL d'image non autorisée");
 
+/** Image de couverture : adresse https publique, ou vide pour la retirer (jamais d'image encodée en `data:`). */
+const coverImageField = z.string().max(500).refine(
+  v => v === '' || (/^https:\/\//i.test(v) && isSafeExternalImageUrl(v)), "URL d'image non autorisée");
+
 export const registerSchema = z.object({
   name:        z.string().min(2, 'Le nom doit avoir au moins 2 caractères').max(100),
   phone:       z.string().min(5, 'Numéro de téléphone invalide').max(20).transform(p => p.replace(/\D/g, '')),
@@ -26,6 +30,8 @@ export const updateProfileSchema = z.object({
   logo:        logoField.optional(),
   address:     z.string().max(200).optional(),
   coverColor:  z.string().regex(/^#[0-9A-Fa-f]{6}$/, 'Couleur hexadécimale invalide').optional(),
+  coverImage:  coverImageField.optional(),
+  coverMode:   z.enum(['background', 'banner']).optional(),
 });
 
 export const changePasswordSchema = z.object({

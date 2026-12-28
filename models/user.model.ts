@@ -11,6 +11,10 @@ export interface IUser extends Document {
   logo: string;
   address: string;
   coverColor: string;
+  /** Image de couverture de la vitrine ; vide : la couleur de la boutique sert de fond. */
+  coverImage?: string;
+  /** `background` : image en fond du bandeau, texte par-dessus ; `banner` : image seule et entière (affiche), texte dessous. */
+  coverMode?: 'background' | 'banner';
   role: 'admin' | 'user';
   isActive: boolean;
   /** Suspension par un administrateur — distinct de isActive (visibilité publique / approbation). */
@@ -47,6 +51,8 @@ const userSchema = new Schema<IUser>(
     logo:        { type: String, default: '🏪' },
     address:     { type: String, default: '' },
     coverColor:  { type: String, default: '#a04343' },
+    coverImage:  { type: String, default: '' },
+    coverMode:   { type: String, enum: ['background', 'banner'], default: 'background' },
     role:        { type: String, enum: ['admin', 'user'], default: 'user' },
     isActive:    { type: Boolean, default: true },
     banned:      { type: Boolean, default: false },
@@ -86,6 +92,8 @@ export type UserPublic = {
   logo: string;
   address: string;
   coverColor: string;
+  coverImage?: string;
+  coverMode?: 'background' | 'banner';
   role: 'admin' | 'user';
   createdAt: Date;
   updatedAt: Date;

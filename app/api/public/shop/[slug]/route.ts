@@ -52,6 +52,8 @@ export async function GET(req: Request, props: { params: Promise<{ slug: string 
       address:     shop.address,
       logo:        shop.logo,
       coverColor:  shop.coverColor,
+      coverImage:  shop.coverImage ?? '',
+      coverMode:   shop.coverMode ?? 'background',
       countryCode: shopCountryCode,
       // `country` calculé dynamiquement — jamais stocké en MongoDB
       country:     dialCodeToName(shopCountryCode) ?? '',

@@ -123,6 +123,21 @@ export async function GET(req: Request) {
           let:      { sid: '$_id' },
           pipeline: [
             { $match:   { $expr: { $eq: ['$shopId', '$$sid'] } } },
+            // Même règle que /api/public/categories : pas de catégorie sans produit visible
+            {
+              $lookup: {
+                from:         'products',
+                localField:   '_id',
+                foreignField: 'categoryId',
+                pipeline: [
+                  { $match: { visibleInShop: { $ne: false } } },
+                  { $limit: 1 },
+                  { $project: { _id: 1 } },
+                ],
+                as: '_products',
+              },
+            },
+            { $match: { '_products.0': { $exists: true } } },
             { $project: { name: 1, color: 1, icon: 1 } },
           ],
           as: '_cats',

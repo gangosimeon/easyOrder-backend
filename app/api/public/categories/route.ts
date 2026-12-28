@@ -4,7 +4,8 @@ import Category from '@/models/category.model';
 import { NextResponse } from 'next/server';
 
 // ── GET /api/public/categories ────────────────────────────────────────────────
-// Retourne toutes les catégories distinctes des boutiques actives
+// Retourne les catégories distinctes des boutiques actives ayant au moins un produit visible
+// (`count` : nombre de boutiques concernées)
 // Pas d'authentification requise
 
 export async function GET() {
@@ -28,6 +29,21 @@ export async function GET() {
           '_shop.isActive': true,
         },
       },
+      // Écarter les catégories sans produit visible (un seul produit suffit : on s'arrête au premier)
+      {
+        $lookup: {
+          from:         'products',
+          localField:   '_id',
+          foreignField: 'categoryId',
+          pipeline: [
+            { $match: { visibleInShop: { $ne: false } } },
+            { $limit: 1 },
+            { $project: { _id: 1 } },
+          ],
+          as: '_products',
+        },
+      },
+      { $match: { '_products.0': { $exists: true } } },
       // Trier par date de mise à jour pour que $first retourne la version la plus récente
       { $sort: { updatedAt: -1 } },
       // Dédoublonner par nom de catégorie

@@ -1,4 +1,6 @@
 import webpush from 'web-push';
+import { readServiceAccount, sendFcm } from '@/lib/fcm';
+import DeviceToken from '@/models/device-token.model';
 import PushSubscription from '@/models/push-subscription.model';
 
 function getVapidDetails() {
@@ -38,7 +40,37 @@ export async function deleteSubscription(endpoint: string): Promise<void> {
   await PushSubscription.deleteOne({ endpoint });
 }
 
-export async function sendPushToUser(
+/** Rattache l'appareil au compte connecté (et le détache du compte précédent). */
+export async function saveDeviceToken(userId: string, token: string): Promise<void> {
+  await DeviceToken.findOneAndUpdate({ token }, { userId, token }, { upsert: true });
+}
+
+/**
+ * Notifie l'utilisateur sur tous ses appareils : navigateurs (Web Push) et application Android (Firebase).
+ * Les deux canaux sont indépendants : la panne de l'un n'empêche pas l'autre.
+ */
+export async function sendPushToUser(userId: string, payload: PushPayload): Promise<void> {
+  const results = await Promise.allSettled([sendWebPush(userId, payload), sendAndroidPush(userId, payload)]);
+  for (const result of results) {
+    if (result.status === 'rejected') console.error('[PushNotification] Canal en échec :', result.reason);
+  }
+}
+
+async function sendAndroidPush(userId: string, payload: PushPayload): Promise<void> {
+  const devices = await DeviceToken.find({ userId }).lean();
+  if (devices.length === 0) return;
+
+  const account = readServiceAccount();
+  if (!account) {
+    console.warn('[PushNotification] FIREBASE_SERVICE_ACCOUNT absent : application Android non notifiée');
+    return;
+  }
+  const expired = await sendFcm(account, devices.map(d => d.token),
+    { title: payload.title, body: payload.body, url: payload.url || '/orders' });
+  if (expired.length) await DeviceToken.deleteMany({ token: { $in: expired } });
+}
+
+async function sendWebPush(
   userId: string,
   payload: PushPayload
 ): Promise<void> {

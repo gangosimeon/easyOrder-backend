@@ -101,11 +101,36 @@ describe('annuaire public : recherche', () => {
     expect(await search('montre')).toEqual([]);
   });
 
+  it('montre en premier les photos des produits trouvés, puis les plus récents', async () => {
+    const shopId = await createShop('A');
+    const divers = await Category.findOne({ shopId }).lean();
+    const sacs = await Category.create({ shopId, name: 'Maroquinerie', normalizedName: 'maroquinerie' });
+    const add = (name: string, day: number, categoryId: unknown = divers!._id, description = '') =>
+      Product.create({ shopId, categoryId, name, description, price: 1000, image: `https://img.test/${day}.jpg`, createdAt: new Date(2026, 0, day) });
+    await add('Sac noir', 1);
+    await add('Sac rouge', 2);
+    await add('Pochette', 3, sacs._id);
+    for (let day = 4; day <= 8; day++) await add(`Robe ${day}`, day);
+
+    const previews = async (query: string): Promise<string[]> => {
+      const body = await (await getShops(new Request(`http://test.local/api/public/shops${query}`))).json();
+      return body.data.shops[0].previewProducts.map((p: { name: string }) => p.name);
+    };
+    expect(await previews('')).toEqual(['Robe 8', 'Robe 7', 'Robe 6', 'Robe 5']);
+    expect(await previews('?search=sac')).toEqual(['Sac rouge', 'Sac noir', 'Robe 8', 'Robe 7']);
+    // Le produit contenant le plus de mots saisis passe devant
+    expect((await previews('?search=sac%20noir')).slice(0, 2)).toEqual(['Sac noir', 'Sac rouge']);
+    expect((await previews('?search=maroquinerie'))[0]).toBe('Pochette');
+    // Mot trouvé dans la boutique seulement : ordre habituel
+    expect((await previews('?search=A'))).toHaveLength(4);
+  });
+
   it('traite les caractères spéciaux comme du texte', async () => {
     await createShop('A', {}, { name: 'Lot (x3) 50%' });
 
     expect(await search('(x3)')).toEqual(['A']);
     expect(await search('.*')).toEqual([]);
     expect(await search('[')).toEqual([]);
+    expect(await search('\u0301')).toEqual(['A']);   // accent isolé : aucun mot, donc aucun filtre
   });
 });

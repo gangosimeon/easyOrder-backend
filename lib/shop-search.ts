@@ -29,7 +29,7 @@ function toWords(search: string): string[] {
 }
 
 /** Boutiques dont un produit visible (ou sa catégorie) ou une annonce en cours contient le mot. */
-async function findShopIdsByContent(regex: object): Promise<Types.ObjectId[]> {
+async function findByContent(regex: object): Promise<{ shopIds: Types.ObjectId[]; categoryIds: Types.ObjectId[] }> {
   const now = new Date();
   const [categoryIds, annonceShopIds] = await Promise.all([
     Category.distinct('_id', { name: regex }),
@@ -46,17 +46,34 @@ async function findShopIdsByContent(regex: object): Promise<Types.ObjectId[]> {
     visibleInShop: { $ne: false },
     $or: [{ name: regex }, { description: regex }, { categoryId: { $in: categoryIds } }],
   });
-  return [...productShopIds, ...annonceShopIds] as Types.ObjectId[];
+  return {
+    shopIds: [...productShopIds, ...annonceShopIds] as Types.ObjectId[],
+    categoryIds: categoryIds as Types.ObjectId[],
+  };
 }
 
-/**
- * Conditions `$and` sur les boutiques : chaque mot saisi doit être présent quelque part, dans les informations
- * de la boutique, ses produits visibles, leurs catégories ou ses annonces en cours.
- */
-export async function buildShopSearchConditions(search: string): Promise<Record<string, unknown>[]> {
-  return Promise.all(toWords(search).map(async word => {
-    const regex = { $regex: toPattern(word), $options: 'i' };
-    const shopIds = await findShopIdsByContent(regex);
-    return { $or: [{ name: regex }, { address: regex }, { description: regex }, { _id: { $in: shopIds } }] };
+export interface ShopSearch {
+  /**
+   * Conditions `$and` sur les boutiques : chaque mot saisi doit être présent quelque part, dans les informations
+   * de la boutique, ses produits visibles, leurs catégories ou ses annonces en cours.
+   */
+  conditions: Record<string, unknown>[];
+  /** Expression d'agrégation sur un produit : nombre de mots saisis qu'il contient (nom, description, catégorie). */
+  productScore: Record<string, unknown>;
+}
+
+export async function buildShopSearch(search: string): Promise<ShopSearch> {
+  const words = await Promise.all(toWords(search).map(async word => {
+    const pattern = toPattern(word);
+    const regex = { $regex: pattern, $options: 'i' };
+    const { shopIds, categoryIds } = await findByContent(regex);
+    const contains = (field: string) => ({ $regexMatch: { input: field, regex: pattern, options: 'i' } });
+    return {
+      condition: { $or: [{ name: regex }, { address: regex }, { description: regex }, { _id: { $in: shopIds } }] },
+      score: {
+        $cond: [{ $or: [contains('$name'), contains('$description'), { $in: ['$categoryId', categoryIds] }] }, 1, 0],
+      },
+    };
   }));
+  return { conditions: words.map(w => w.condition), productScore: { $add: words.map(w => w.score) } };
 }

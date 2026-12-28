@@ -4,7 +4,7 @@ import User               from '@/models/user.model';
 import { NextResponse }   from 'next/server';
 import { PipelineStage }  from 'mongoose';
 import { dialCodeToName } from '@/lib/country-utils';
-import { buildShopSearchConditions } from '@/lib/shop-search';
+import { buildShopSearch } from '@/lib/shop-search';
 
 // Échappe les métacaractères regex pour éviter le ReDoS via un $regex construit
 // à partir d'une entrée utilisateur non authentifiée (category ; search : voir lib/shop-search).
@@ -73,9 +73,8 @@ export async function GET(req: Request) {
       isActive: { $ne: false },
     };
 
-    if (search) {
-      matchStage['$and'] = await buildShopSearchConditions(search);
-    }
+    const shopSearch = search ? await buildShopSearch(search) : null;
+    if (shopSearch?.conditions.length) matchStage['$and'] = shopSearch.conditions;
 
     const pipeline: PipelineStage[] = [
       { $match: matchStage },
@@ -106,7 +105,9 @@ export async function GET(req: Request) {
           let:      { sid: '$_id' },
           pipeline: [
             { $match: { $expr: { $eq: ['$shopId', '$$sid'] }, image: { $ne: '' }, visibleInShop: { $ne: false } } },
-            { $sort:  { createdAt: -1 } },
+            // Recherche : les produits trouvés d'abord, puis les plus récents
+            ...(shopSearch ? [{ $addFields: { _score: shopSearch.productScore } }] : []),
+            { $sort:  { ...(shopSearch ? { _score: -1 as const } : {}), createdAt: -1 } },
             { $limit: 4 },
             { $project: { image: 1, name: 1 } },
           ],

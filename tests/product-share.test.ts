@@ -41,7 +41,7 @@ describe('lien de partage produit', () => {
     expect(await getProductOGData(shop.slug, productId)).toBeNull();
   });
 
-  it("donne le prix facturé et une image d'aperçu 1200×630 ", async () => {
+  it("donne le prix facturé et une image d'aperçu 1200×630", async () => {
     const { shop, productId } = await shopWithProduct('70000044');
     const og = await getProductOGData(shop.slug, productId);
     expect(og?.price).toBe(12000);

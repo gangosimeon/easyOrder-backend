@@ -4,9 +4,10 @@ import User               from '@/models/user.model';
 import { NextResponse }   from 'next/server';
 import { PipelineStage }  from 'mongoose';
 import { dialCodeToName } from '@/lib/country-utils';
+import { buildShopSearchConditions } from '@/lib/shop-search';
 
 // Échappe les métacaractères regex pour éviter le ReDoS via un $regex construit
-// à partir d'une entrée utilisateur non authentifiée (search/category).
+// à partir d'une entrée utilisateur non authentifiée (category ; search : voir lib/shop-search).
 function escapeRegExp(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -51,6 +52,7 @@ interface ShopsListResponse {
 
 // ── GET /api/public/shops ─────────────────────────────────────────────────────
 // Params : search, category, countryCode (optionnel), page (défaut 1), limit (défaut 25, max 100)
+// search : nom, adresse et description de la boutique, produits, catégories et annonces en cours.
 // Si countryCode est fourni : boutiques du même pays en premier, puis les autres.
 // Aucune boutique n'est filtrée ou masquée.
 
@@ -72,11 +74,7 @@ export async function GET(req: Request) {
     };
 
     if (search) {
-      const safeSearch = escapeRegExp(search);
-      matchStage['$or'] = [
-        { name:    { $regex: safeSearch, $options: 'i' } },
-        { address: { $regex: safeSearch, $options: 'i' } },
-      ];
+      matchStage['$and'] = await buildShopSearchConditions(search);
     }
 
     const pipeline: PipelineStage[] = [

@@ -1,5 +1,6 @@
 import webpush from 'web-push';
 import { readServiceAccount, sendFcm } from '@/lib/fcm';
+import { recordAndroidPush } from '@/lib/push-status';
 import DeviceToken from '@/models/device-token.model';
 import PushSubscription from '@/models/push-subscription.model';
 
@@ -58,15 +59,36 @@ export async function sendPushToUser(userId: string, payload: PushPayload): Prom
 
 async function sendAndroidPush(userId: string, payload: PushPayload): Promise<void> {
   const devices = await DeviceToken.find({ userId }).lean();
-  if (devices.length === 0) return;
+  const result = { devices: devices.length, sent: 0, expired: 0, errors: [] as string[] };
+  if (devices.length === 0) {
+    recordAndroidPush(result);
+    return;
+  }
 
-  const account = readServiceAccount();
+  let account: ReturnType<typeof readServiceAccount>;
+  try {
+    account = readServiceAccount();
+  } catch (err) {
+    recordAndroidPush({ ...result, errors: ['key_invalid'] });
+    throw err;
+  }
   if (!account) {
+    recordAndroidPush({ ...result, errors: ['key_absent'] });
     console.warn('[PushNotification] FIREBASE_SERVICE_ACCOUNT absent : application Android non notifiée');
     return;
   }
-  const expired = await sendFcm(account, devices.map(d => d.token),
-    { title: payload.title, body: payload.body, url: payload.url || '/orders' });
+  let outcome: Awaited<ReturnType<typeof sendFcm>>;
+  try {
+    outcome = await sendFcm(account, devices.map(d => d.token),
+      { title: payload.title, body: payload.body, url: payload.url || '/orders' });
+  } catch (err) {
+    recordAndroidPush({ ...result, errors: ['auth_failed'] });
+    throw err;
+  }
+  const { expired, errors } = outcome;
+  recordAndroidPush({
+    ...result, expired: expired.length, errors, sent: devices.length - expired.length - errors.length,
+  });
   if (expired.length) await DeviceToken.deleteMany({ token: { $in: expired } });
 }
 

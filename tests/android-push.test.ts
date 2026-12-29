@@ -6,6 +6,7 @@ vi.unmock('@/services/push-notification.service');
 vi.mock('web-push', () => ({ default: { setVapidDetails: vi.fn(), sendNotification: vi.fn() } }));
 
 import webpush from 'web-push';
+import { GET as health } from '@/app/api/health/route';
 import { POST as registerDevice } from '@/app/api/notifications/device/route';
 import DeviceToken from '@/models/device-token.model';
 import PushSubscription from '@/models/push-subscription.model';
@@ -97,6 +98,30 @@ describe('notifications de l\'application Android', () => {
     }
     expect(webpush.sendNotification).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(1);
+  });
+
+  it('/api/health dit où l\'envoi bloque, sans rien révéler', async () => {
+    const status = async () => (await (await health()).json()).checks.androidPush;
+    const a = await createShop('Awa', '70000208');
+    await sendPushToUser(a.id, PAYLOAD);
+    expect(await status()).toMatchObject({ key: 'ok', last: { devices: 0, sent: 0, errors: [] } });
+
+    await register(a.token, { token: TOKEN_A });
+    await sendPushToUser(a.id, PAYLOAD);
+    expect(await status()).toMatchObject({ key: 'ok', last: { devices: 1, sent: 1, errors: [] } });
+
+    reply = () => Response.json({ error: { status: 'PERMISSION_DENIED' } }, { status: 403 });
+    await sendPushToUser(a.id, PAYLOAD);
+    const refused = await status();
+    expect(refused.last).toMatchObject({ sent: 0, errors: ['http_403'] });
+    expect(JSON.stringify(refused)).not.toContain(TOKEN_A);
+
+    vi.stubEnv('FIREBASE_SERVICE_ACCOUNT', '');
+    await sendPushToUser(a.id, PAYLOAD);
+    expect(await status()).toMatchObject({ key: 'absent', last: { errors: ['key_absent'] } });
+    vi.stubEnv('FIREBASE_SERVICE_ACCOUNT', 'coupee');
+    await sendPushToUser(a.id, PAYLOAD);
+    expect(await status()).toMatchObject({ key: 'invalid', last: { errors: ['key_invalid'] } });
   });
 
   it('refuse un appareil sans connexion ou un jeton invalide', async () => {

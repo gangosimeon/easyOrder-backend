@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { connectDB }    from '@/lib/db';
 import { getOGCacheStats } from '@/lib/shop-og';
+import { getAndroidPushStatus } from '@/lib/push-status';
 
 // ── /api/health — Endpoint de monitoring (Docker HEALTHCHECK, UptimeRobot…) ──
 // Public : pas d'auth requise
@@ -54,6 +55,8 @@ export async function GET() {
         status: heapMb < 400 ? 'ok' : 'warning',
         heapMb,
       },
+      // Informatif : une panne des notifications ne rend pas le service « degraded ».
+      androidPush: getAndroidPushStatus(),
     },
     version: process.env.npm_package_version ?? '1.0.0',
     env:     process.env.NODE_ENV ?? 'unknown',

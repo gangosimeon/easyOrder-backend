@@ -28,7 +28,10 @@ jobs:
             NEXT_PUBLIC_BASE_URL=https://easy-order.duckdns.org
 
       - uses: appleboy/ssh-action@v1
+        env:
+          FIREBASE_SERVICE_ACCOUNT: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
         with:
+          envs: FIREBASE_SERVICE_ACCOUNT
           host: ${{ secrets.SSH_HOST }}
           port: 4422
           username: ${{ secrets.SSH_USER }}
@@ -36,15 +39,23 @@ jobs:
           script: |
             set -e
             cd ~/apps/easyorder
-            # La clé Firebase est dans le .env du serveur : son docker-compose.yml doit la transmettre au backend.
-            if ! docker compose config 2>/dev/null | grep -q FIREBASE_SERVICE_ACCOUNT; then
-              cp docker-compose.yml docker-compose.yml.avant-firebase
-              sed -i -E 's/^( *)VAPID_PRIVATE_KEY:.*$/&\n\1FIREBASE_SERVICE_ACCOUNT: ${FIREBASE_SERVICE_ACCOUNT:-}/; s/^( *- *)VAPID_PRIVATE_KEY=.*$/&\n\1FIREBASE_SERVICE_ACCOUNT=${FIREBASE_SERVICE_ACCOUNT:-}/' docker-compose.yml
-              if ! docker compose config -q; then
-                echo "docker-compose.yml invalide après modification : version précédente rétablie"
-                cp docker-compose.yml.avant-firebase docker-compose.yml
-              fi
+            # Clé Firebase (notifications Android) : secret GitHub installé dans un fichier Compose complémentaire,
+            # lisible par ce seul utilisateur. Il a priorité sur docker-compose.yml et .env.
+            O=docker-compose.override.yml
+            if [ -z "$FIREBASE_SERVICE_ACCOUNT" ]; then
+              echo "Secret GitHub FIREBASE_SERVICE_ACCOUNT absent : configuration du serveur inchangée"
+            elif [ -f "$O" ] && ! grep -q "Généré par le déploiement" "$O"; then
+              echo "$O existe déjà et n'a pas été créé par ce déploiement : laissé tel quel"
+            else
+              # JSON collé tel quel : encodé. Base64 : espaces et retours à la ligne retirés.
+              case "$FIREBASE_SERVICE_ACCOUNT" in
+                *"{"*) K=$(printf '%s' "$FIREBASE_SERVICE_ACCOUNT" | base64 | tr -d '[:space:]') ;;
+                *)     K=$(printf '%s' "$FIREBASE_SERVICE_ACCOUNT" | tr -d '[:space:]') ;;
+              esac
+              rm -f "$O"
+              (umask 077; printf '# Généré par le déploiement GitHub : ne pas modifier.\nservices:\n  easyorder-backend:\n    environment:\n      FIREBASE_SERVICE_ACCOUNT: "%s"\n' "$K" > "$O")
             fi
+            unset FIREBASE_SERVICE_ACCOUNT K
             docker compose pull
             docker compose up -d
             # Longueur seulement, jamais la valeur (journal public) : environ 3000 attendu pour le backend.

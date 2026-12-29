@@ -65,10 +65,13 @@ async function getAccessToken(account: ServiceAccount): Promise<string> {
   return accessToken.value;
 }
 
-/** Envoie le message à chaque appareil ; renvoie les jetons que Firebase déclare désinstallés ou expirés. */
-export async function sendFcm(account: ServiceAccount, tokens: string[], message: FcmMessage): Promise<string[]> {
+/** Envoie le message à chaque appareil. `expired` : jetons que Firebase déclare désinstallés ou périmés. */
+export async function sendFcm(
+  account: ServiceAccount, tokens: string[], message: FcmMessage,
+): Promise<{ expired: string[]; errors: string[] }> {
   const bearer = await getAccessToken(account);
   const expired: string[] = [];
+  const errors: string[] = [];
 
   await Promise.all(tokens.map(async token => {
     try {
@@ -88,12 +91,17 @@ export async function sendFcm(account: ServiceAccount, tokens: string[], message
       });
       if (res.ok) return;
       const error = await res.text();
-      if (error.includes('UNREGISTERED')) expired.push(token);
-      else console.error(`[FCM] Envoi refusé (${res.status}) : ${error.slice(0, 300)}`);
+      if (error.includes('UNREGISTERED')) {
+        expired.push(token);
+        return;
+      }
+      errors.push(`http_${res.status}`);
+      console.error(`[FCM] Envoi refusé (${res.status}) : ${error.slice(0, 300)}`);
     } catch (err) {
+      errors.push('network');
       console.error('[FCM] Envoi impossible :', (err as Error).message);
     }
   }));
 
-  return expired;
+  return { expired, errors };
 }

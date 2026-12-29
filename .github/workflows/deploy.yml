@@ -36,6 +36,19 @@ jobs:
           script: |
             set -e
             cd ~/apps/easyorder
+            # La clé Firebase est dans le .env du serveur : son docker-compose.yml doit la transmettre au backend.
+            if ! docker compose config 2>/dev/null | grep -q FIREBASE_SERVICE_ACCOUNT; then
+              cp docker-compose.yml docker-compose.yml.avant-firebase
+              sed -i -E 's/^( *)VAPID_PRIVATE_KEY:.*$/&\n\1FIREBASE_SERVICE_ACCOUNT: ${FIREBASE_SERVICE_ACCOUNT:-}/; s/^( *- *)VAPID_PRIVATE_KEY=.*$/&\n\1FIREBASE_SERVICE_ACCOUNT=${FIREBASE_SERVICE_ACCOUNT:-}/' docker-compose.yml
+              if ! docker compose config -q; then
+                echo "docker-compose.yml invalide après modification : version précédente rétablie"
+                cp docker-compose.yml.avant-firebase docker-compose.yml
+              fi
+            fi
             docker compose pull
             docker compose up -d
+            # Longueur seulement, jamais la valeur (journal public) : environ 3000 attendu pour le backend.
+            for s in $(docker compose ps --services); do
+              echo "FIREBASE_SERVICE_ACCOUNT, $s : $(docker compose exec -T "$s" sh -c 'echo ${#FIREBASE_SERVICE_ACCOUNT}' < /dev/null 2>/dev/null || echo illisible) caractères"
+            done
             docker image prune -f
